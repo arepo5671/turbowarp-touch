@@ -20,11 +20,19 @@ jobs:
         with:
           node-version: 20
       - name: Register touch addon group and Virtual Controls extension category
+        env:
+          SITE_REPO: ${{ github.repository }}
         run: |
           python3 - <<'PY'
-          import json, pathlib
+          import json, os, pathlib, re
 
           root = pathlib.Path('.')
+          # Derive the Pages base URL from the repository running this workflow, so renaming
+          # the repo never breaks the extension URL again.
+          owner, repo = os.environ.get('SITE_REPO', 'arepo5671/turbowarp-touch').split('/')
+          base = f'https://{owner}.github.io/{repo}'
+          ext_url = f'{base}/extensions/virtual-controls.js'
+          icon_url = f'{base}/extensions/virtual-controls.svg'
 
           # ---------- Part 1: touch-pinch-zoom addon in a dedicated Touchscreen group ----------
           folder = root / 'src/addons/addons/touch-pinch-zoom'
@@ -103,29 +111,37 @@ jobs:
           lib_entry = '''    {
                   name: 'Virtual Controls',
                   extensionId: 'virtualcontrols',
-                  extensionURL: 'https://arepo5671.github.io/scratch-gui/extensions/virtual-controls.js',
-                  iconURL: 'https://arepo5671.github.io/scratch-gui/extensions/virtual-controls.svg',
+                  extensionURL: '__EXT_URL__',
+                  iconURL: '__ICON_URL__',
                   description: 'Add on-screen buttons and joysticks that press keys on touch screens.',
                   tags: ['touch'],
                   incompatibleWithScratch: true,
                   featured: true
               },
-          '''
+          '''.replace('__EXT_URL__', ext_url).replace('__ICON_URL__', icon_url)
           if "extensionId: 'virtualcontrols'" not in t:
               marker = 'export default [\n'
               assert marker in t
               t = t.replace(marker, marker + lib_entry, 1)
-              p.write_text(t)
+          else:
+              t = re.sub(r"extensionURL: '[^']*virtual-controls\.js'", f"extensionURL: '{ext_url}'", t)
+              t = re.sub(r"iconURL: 'https?://[^']*virtual-controls\.svg'", f"iconURL: '{icon_url}'", t)
+          p.write_text(t)
 
           # Unsandboxed extension: our own origin must be trusted, otherwise it runs in an iframe.
           p = root / 'src/containers/tw-security-manager.jsx'
           t = p.read_text()
-          if 'arepo5671.github.io/scratch-gui/extensions/' not in t:
-              needle = '    // For development.\n'
-              addition = ("    // Trust our own bundled extensions (unsandboxed).\n"
-                          "    url.startsWith('https://arepo5671.github.io/scratch-gui/extensions/') ||\n\n")
-              assert needle in t
-              t = t.replace(needle, addition + needle, 1)
+          trust_line = f"    url.startsWith('{base}/extensions/') ||\n"
+          if trust_line not in t:
+              t = re.sub(r"    url\.startsWith\('https?://[^']*github\.io/[^']*/extensions/'\)\s*\|\|\n", '', t)
+              if '// Trust our own bundled extensions (unsandboxed).' not in t:
+                  needle = '    // For development.\n'
+                  assert needle in t
+                  t = t.replace(needle,
+                      "    // Trust our own bundled extensions (unsandboxed).\n" + trust_line + "\n" + needle, 1)
+              else:
+                  t = t.replace('    // Trust our own bundled extensions (unsandboxed).\n',
+                      '    // Trust our own bundled extensions (unsandboxed).\n' + trust_line, 1)
               p.write_text(t)
 
           # Icon for the library item. static/ is copied verbatim into build/ by webpack.
@@ -140,7 +156,7 @@ jobs:
           </svg>
           ''')
           assert (root / 'static/extensions/virtual-controls.js').exists(), 'static/extensions/virtual-controls.js missing'
-          print('Touchscreen addon group + Virtual Controls extension library category registered')
+          print(f'Registered Touchscreen addon group + Virtual Controls at {base}/extensions/')
           PY
       - run: npm install
       - run: NODE_ENV=production ROUTING_STYLE=hash npm run build
