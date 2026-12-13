@@ -2,7 +2,7 @@ A fork of TurboWarp's `scratch-gui` with a built-in touch adaptation addon, pack
 
 ## Differences from upstream
 
-One addon is added: **Touch Pinch Zoom** (`touch-pinch-zoom`). It is registered in the editor's own addon system (`addons.html`), is enabled by default, and has no settings entries.
+One addon is added: **Touch Pinch Zoom** (`touch-pinch-zoom`).
 
 - Two-finger pinch is converted into a `ctrlKey` wheel event on the Blockly workspace, so spreading zooms in and pinching zooms out.
 - On the costume canvas, a single-finger `touchstart` is held until one of three things happens:
