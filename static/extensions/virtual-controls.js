@@ -62,15 +62,41 @@
     return Math.max(lo, Math.min(hi, v));
   }
 
+  function finite (v, fallback) {
+    var n = Number(v);
+    return isFinite(n) ? n : fallback;
+  }
+
   function style (el, props) {
     Object.keys(props).forEach(function (k) { el.style[k] = props[k]; });
   }
 
   function findStageCanvas () {
-    var renderer = Scratch.vm && Scratch.vm.runtime && Scratch.vm.runtime.renderer;
+    var vm = Scratch.vm;
+    var runtime = vm && vm.runtime;
+    var renderer = (runtime && runtime.renderer) || (vm && vm.renderer);
     var canvas = renderer && (renderer.canvas || renderer._canvas);
     if (canvas && canvas.isConnected !== false) return canvas;
     return document.querySelector('[class*="stage"] canvas, canvas') || null;
+  }
+
+  // Scratch coordinate space: origin at the stage center, y increases upward.
+  // The renderer's native size is the logical stage size, including custom
+  // stage sizes set with TurboWarp's advanced settings.
+  function stageSize () {
+    var vm = Scratch.vm;
+    var runtime = vm && vm.runtime;
+    var renderer = (runtime && runtime.renderer) || (vm && vm.renderer);
+    if (renderer && typeof renderer.getNativeSize === 'function') {
+      try {
+        var n = renderer.getNativeSize();
+        if (n && n[0] > 0 && n[1] > 0) return {w: n[0], h: n[1]};
+      } catch (e) { /* ignore */ }
+    }
+    if (runtime && runtime.stageWidth > 0 && runtime.stageHeight > 0) {
+      return {w: runtime.stageWidth, h: runtime.stageHeight};
+    }
+    return {w: 480, h: 360};
   }
 
   class VirtualControls {
@@ -92,6 +118,7 @@
       this._ro = null;
       this._canvas = null;
       this._last = '';
+      this._stageKey = '';
     }
 
     getInfo () {
@@ -107,22 +134,22 @@
           {
             opcode: 'addButton',
             blockType: BlockType.COMMAND,
-            text: 'add button [LABEL] key [KEY] x [X] y [Y] size [SIZE]',
+            text: 'add button [LABEL] key [KEY] at x: [X] y: [Y] size [SIZE]',
             arguments: {
               LABEL: {type: ArgumentType.STRING, defaultValue: 'A'},
               KEY: {type: ArgumentType.STRING, defaultValue: 'space'},
-              X: {type: ArgumentType.NUMBER, defaultValue: 85},
-              Y: {type: ArgumentType.NUMBER, defaultValue: 75},
+              X: {type: ArgumentType.NUMBER, defaultValue: 170},
+              Y: {type: ArgumentType.NUMBER, defaultValue: -90},
               SIZE: {type: ArgumentType.NUMBER, defaultValue: 56}
             }
           },
           {
             opcode: 'addJoystick',
             blockType: BlockType.COMMAND,
-            text: 'add joystick x [X] y [Y] size [SIZE]',
+            text: 'add joystick at x: [X] y: [Y] size [SIZE]',
             arguments: {
-              X: {type: ArgumentType.NUMBER, defaultValue: 18},
-              Y: {type: ArgumentType.NUMBER, defaultValue: 75},
+              X: {type: ArgumentType.NUMBER, defaultValue: -170},
+              Y: {type: ArgumentType.NUMBER, defaultValue: -90},
               SIZE: {type: ArgumentType.NUMBER, defaultValue: 110}
             }
           },
@@ -161,6 +188,22 @@
       };
     }
 
+    /* ---------- coordinate conversion ---------- */
+
+    scratchToPercent (x, y) {
+      var ss = stageSize();
+      return {
+        x: clamp((finite(x, 0) + ss.w / 2) / ss.w * 100, -200, 300),
+        y: clamp((ss.h / 2 - finite(y, 0)) / ss.h * 100, -200, 300)
+      };
+    }
+
+    // One Scratch unit, expressed in pixels of the unscaled inner box.
+    scratchToPixels (size) {
+      var ss = stageSize();
+      return size * ((this.baseW || ss.w) / ss.w);
+    }
+
     /* ---------- stage layer ---------- */
 
     ensureLayer () {
@@ -173,7 +216,7 @@
       layer.setAttribute('data-virtual-controls', '');
       style(layer, {
         position: 'absolute', pointerEvents: 'none', touchAction: 'none',
-        zIndex: '5', overflow: 'visible', userSelect: 'none', webkitUserSelect: 'none',
+        zIndex: '5', overflow: 'hidden', userSelect: 'none', webkitUserSelect: 'none',
         fontFamily: 'sans-serif'
       });
       var inner = document.createElement('div');
@@ -191,7 +234,7 @@
       this.baseW = 0;
       this.baseH = 0;
       this._last = '';
-      var self = this;
+      this._stageKey = '';
       this.controls.forEach(function (c) { inner.appendChild(c.el); });
       this.sync();
       this.startSync();
@@ -216,6 +259,14 @@
         }
       }
       if (!this.baseW) { this.baseW = cr.width; this.baseH = cr.height; }
+
+      var ss = stageSize();
+      var stageKey = ss.w + ',' + ss.h;
+      if (stageKey !== this._stageKey) {
+        this._stageKey = stageKey;
+        this.relayout();
+      }
+
       var sx = cr.width / this.baseW;
       var sy = cr.height / this.baseH;
       var left = cr.left - hr.left;
@@ -233,6 +284,12 @@
       });
       this.scaleX = sx;
       this.scaleY = sy;
+    }
+
+    relayout () {
+      this.controls.forEach(function (c) {
+        if (c.relayout) c.relayout();
+      });
     }
 
     startSync () {
@@ -273,13 +330,14 @@
       this._canvas = null;
     }
 
-    place (el, x, y, size) {
+    // x and y are Scratch coordinates; sizePx is in inner-box pixels.
+    place (el, x, y, sizePx) {
+      var p = this.scratchToPercent(x, y);
       style(el, {
         position: 'absolute',
-        left: clamp(Number(x), 0, 100) + '%',
-        top: clamp(Number(y), 0, 100) + '%',
+        left: p.x + '%', top: p.y + '%',
         transform: 'translate(-50%, -50%)',
-        width: size + 'px', height: size + 'px',
+        width: sizePx + 'px', height: sizePx + 'px',
         pointerEvents: 'auto', touchAction: 'none', boxSizing: 'border-box'
       });
     }
@@ -329,16 +387,23 @@
       if (!layer) return;
       var self = this;
       var key = normalizeKey(args.KEY);
-      var size = clamp(Number(args.SIZE), 24, 200) || 56;
+      var x = finite(args.X, 0);
+      var y = finite(args.Y, 0);
+      var size = clamp(Number(args.SIZE), 24, 200) || 56; // Scratch units
       var el = document.createElement('div');
       style(el, {
         display: 'flex', alignItems: 'center', justifyContent: 'center',
         borderRadius: '50%', background: 'rgba(40, 120, 220, 0.55)',
         border: '2px solid rgba(255, 255, 255, 0.85)', color: '#fff',
-        fontSize: Math.round(size / 3.2) + 'px', fontWeight: 'bold'
+        fontWeight: 'bold'
       });
       el.textContent = String(args.LABEL == null ? '' : args.LABEL) || keyLabel(key);
-      this.place(el, args.X, args.Y, size);
+      var relayout = function () {
+        var px = self.scratchToPixels(size);
+        self.place(el, x, y, px);
+        el.style.fontSize = Math.round(px / 3.2) + 'px';
+      };
+      relayout();
       el.addEventListener('pointerdown', function (e) {
         e.preventDefault();
         e.stopPropagation();
@@ -352,33 +417,43 @@
         window.addEventListener('pointercancel', up);
       });
       this.inner.appendChild(el);
-      this.controls.push({el: el, release: function () { self.release(key); }});
+      this.controls.push({el: el, relayout: relayout, release: function () { self.release(key); }});
     }
 
     addJoystick (args) {
       var layer = this.ensureLayer();
       if (!layer) return;
       var self = this;
-      var size = clamp(Number(args.SIZE), 40, 220) || 110;
-      var baseRadius = size * 0.5;
+      var x = finite(args.X, 0);
+      var y = finite(args.Y, 0);
+      var size = clamp(Number(args.SIZE), 40, 220) || 110; // Scratch units
+      var baseRadius = 0;
       var base = document.createElement('div');
       style(base, {
         borderRadius: '50%', background: 'rgba(20, 20, 30, 0.35)',
         border: '2px solid rgba(255, 255, 255, 0.7)'
       });
-      this.place(base, args.X, args.Y, size);
-      var knobSize = Math.round(size * 0.42);
       var knob = document.createElement('div');
       style(knob, {
         position: 'absolute', left: '50%', top: '50%',
-        width: knobSize + 'px', height: knobSize + 'px',
-        marginLeft: '-' + Math.round(knobSize / 2) + 'px',
-        marginTop: '-' + Math.round(knobSize / 2) + 'px',
         borderRadius: '50%', background: 'rgba(255, 255, 255, 0.8)',
         pointerEvents: 'none'
       });
       base.appendChild(knob);
       this.inner.appendChild(base);
+
+      var relayout = function () {
+        var px = self.scratchToPixels(size);
+        self.place(base, x, y, px);
+        baseRadius = px * 0.5;
+        var knobSize = Math.round(px * 0.42);
+        style(knob, {
+          width: knobSize + 'px', height: knobSize + 'px',
+          marginLeft: '-' + Math.round(knobSize / 2) + 'px',
+          marginTop: '-' + Math.round(knobSize / 2) + 'px'
+        });
+      };
+      relayout();
 
       var pointerId = null;
       var down = {};
@@ -428,7 +503,7 @@
         window.addEventListener('pointercancel', end);
         move(e);
       });
-      this.controls.push({el: base, release: end});
+      this.controls.push({el: base, relayout: relayout, release: end});
     }
 
     setJoystickKey (args) {
@@ -439,7 +514,6 @@
 
     clearControls () {
       this.releaseAll();
-      var self = this;
       this.controls.forEach(function (c) {
         if (c.el.parentNode) c.el.parentNode.removeChild(c.el);
       });
@@ -451,6 +525,7 @@
       this.host = null;
       this.baseW = 0;
       this.baseH = 0;
+      this._stageKey = '';
     }
 
     showControls () {
