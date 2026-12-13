@@ -1,0 +1,356 @@
+/* TurboWarp addon userscript: two-finger pinch zoom. `api` is the addon public API. */
+export default function (api) {
+  'use strict';
+  var GAIN = 2.0;                 // pinch sensitivity; edit this line to tune
+  var BLOCK_SINGLE_POINTER = true;
+  var CANCEL_PENDING_STROKE = true;
+  var GUARD_PAINT_START = true;   // costume-canvas state machine, always on
+
+  var MOVE_TOLERANCE = 12;        // beyond this distance it is drawing, not a zoom candidate
+  var PAINT_CANVAS_SELECTOR = '[class*="paint-editor"] canvas, [class*="scrollable-canvas"] canvas';
+
+  var MIN_DELTA_PX = 1;           // ignore jitter below this distance
+  var MIN_INTERVAL_MS = 16;       // throttle to ~one frame to avoid Blockly reflow
+  var CLICK_SUPPRESS_MS = 300;    // suppress synthetic mouse events after the gesture
+  var DISABLE_NATIVE_PINCH = true;// disable native pinch-zoom so it does not stack
+
+  var active = false;             // a two-finger gesture is in progress
+  var lastDist = 0;
+  var pendingDist = 0;
+  var lastDispatch = 0;
+  var suppressUntil = 0;
+  var firstTouch = null;
+
+  // On the costume canvas a single-finger touchstart is held until one of
+  // "drag / second finger / lift" decides what it was. No time limit.
+  var pendingStart = null;
+  var pendingMoves = [];
+  // Draining state: from the second finger down until no finger remains.
+  // All remaining single-finger touch events are blocked in the capture phase.
+  var draining = false;
+
+  if (DISABLE_NATIVE_PINCH) {
+    var applyViewport = function () {
+      var vp = document.querySelector('meta[name="viewport"]');
+      if (!vp) return false;
+      var c = vp.getAttribute('content') || '';
+      if (/user-scalable\s*=\s*no/.test(c)) return true;
+      c = c.replace(/,?\s*maximum-scale=[^,]*/g, '')
+           .replace(/,?\s*user-scalable=[^,]*/g, '');
+      vp.setAttribute('content', c + ', maximum-scale=1, user-scalable=no');
+      return true;
+    };
+    if (!applyViewport()) {
+      document.addEventListener('DOMContentLoaded', applyViewport, {once: true});
+    }
+  }
+
+  function dist (a, b) {
+    var dx = a.clientX - b.clientX;
+    var dy = a.clientY - b.clientY;
+    return Math.sqrt(dx * dx + dy * dy);
+  }
+
+  function isPaintCanvas (el) {
+    return !!(el && typeof el.closest === 'function' && el.closest(PAINT_CANVAS_SELECTOR));
+  }
+
+  function cloneTouches (list) {
+    var out = [];
+    for (var i = 0; i < (list && list.length || 0); i++) {
+      var t = list[i];
+      out.push({
+        identifier: t.identifier || 0,
+        clientX: t.clientX, clientY: t.clientY,
+        pageX: t.pageX || t.clientX, pageY: t.pageY || t.clientY,
+        screenX: t.screenX || t.clientX, screenY: t.screenY || t.clientY,
+        target: t.target || null,
+        radiusX: t.radiusX || 0, radiusY: t.radiusY || 0,
+        force: t.force === undefined ? 1 : t.force,
+        rotationAngle: t.rotationAngle || 0
+      });
+    }
+    return out;
+  }
+
+  function makeTouchEvent (type, src) {
+    var ev = new Event(type, {bubbles: true, cancelable: true});
+    Object.defineProperty(ev, 'touches', {value: cloneTouches(src.touches)});
+    Object.defineProperty(ev, 'targetTouches', {value: cloneTouches(src.targetTouches || src.touches)});
+    Object.defineProperty(ev, 'changedTouches', {value: cloneTouches(src.changedTouches || src.touches)});
+    Object.defineProperty(ev, '__twSynthetic', {value: true});
+    return ev;
+  }
+
+  function dropPendingStart () {
+    pendingStart = null;
+    pendingMoves = [];
+  }
+
+  function snapshot (e) {
+    return {
+      target: e.target,
+      touches: cloneTouches(e.touches),
+      targetTouches: cloneTouches(e.targetTouches || e.touches),
+      changedTouches: cloneTouches(e.changedTouches || e.touches)
+    };
+  }
+
+  // Decision = drawing: replay the held touchstart plus buffered touchmoves,
+  // then stop intercepting so paper.js keeps drawing normally.
+  function flushPendingStart () {
+    if (!pendingStart) return;
+    var s = pendingStart;
+    var moves = pendingMoves.slice();
+    dropPendingStart();
+    try {
+      if (s.target && s.target.dispatchEvent) s.target.dispatchEvent(makeTouchEvent('touchstart', s));
+      for (var i = 0; i < moves.length; i++) {
+        var m = moves[i];
+        if (m.target && m.target.dispatchEvent) m.target.dispatchEvent(makeTouchEvent('touchmove', m));
+      }
+    } catch (err) { /* replay failure does not affect gesture blocking */ }
+  }
+
+  // Decision = tap: no drag, no second finger. Commit one dot at lift time
+  // with a synthetic touchstart/touchend pair. paper.js never saw a toolDown.
+  function commitTap () {
+    if (!pendingStart) return;
+    var s = pendingStart;
+    dropPendingStart();
+    try {
+      if (!s.target || !s.target.dispatchEvent) return;
+      s.target.dispatchEvent(makeTouchEvent('touchstart', s));
+      s.target.dispatchEvent(makeTouchEvent('touchend', {
+        touches: [], targetTouches: [], changedTouches: s.changedTouches
+      }));
+    } catch (err) { /* commit failure does not affect state cleanup */ }
+  }
+
+  function makeWheel (x, y, sx, sy, deltaY) {
+    var opts = {
+      bubbles: true, cancelable: true, view: window, detail: 0,
+      clientX: x, clientY: y, screenX: sx, screenY: sy,
+      button: 0, buttons: 0,
+      ctrlKey: true,       // scratch-blocks uses this to distinguish zoom from pan
+      metaKey: false, shiftKey: false, altKey: false,
+      deltaX: 0, deltaY: deltaY, deltaZ: 0, deltaMode: 0
+    };
+    var ev;
+    if (typeof WheelEvent === 'function') {
+      try { ev = new WheelEvent('wheel', opts); } catch (e) { /* fall through to fallback */ }
+    }
+    if (!ev || ev.type !== 'wheel') {
+      if (typeof MouseEvent === 'function') {
+        ev = new MouseEvent('wheel', opts);
+      } else {
+        ev = document.createEvent('MouseEvents');
+        ev.initMouseEvent('wheel', true, true, window, 0,
+          sx, sy, x, y, true, false, false, false, 0, null);
+      }
+      ['deltaX', 'deltaY', 'deltaZ', 'deltaMode', 'ctrlKey'].forEach(function (k) {
+        try { Object.defineProperty(ev, k, {value: opts[k], configurable: true}); }
+        catch (e2) { /* read-only property, ignore */ }
+      });
+    }
+    return ev;
+  }
+
+  function pickTarget (x, y) {
+    var el = document.elementFromPoint(x, y);
+    if (!el) return document.body;
+    if (typeof el.closest === 'function' && el.closest('.blocklyWorkspace')) return el;
+    var svg = (typeof el.closest === 'function' && el.closest('.blocklySvg')) ||
+      (typeof el.closest === 'function' && el.closest('.injectionDiv'));
+    if (svg) {
+      var bg = svg.querySelector('.blocklyWorkspace > rect') ||
+        svg.querySelector('.blocklyWorkspace rect');
+      if (bg) return bg;
+    }
+    return el;
+  }
+
+  function dispatchZoom (x, y, sx, sy) {
+    if (Math.abs(pendingDist) < MIN_DELTA_PX) return;
+    var ev = makeWheel(x, y, sx, sy, -GAIN * pendingDist);
+    pendingDist = 0;
+    lastDispatch = Date.now();
+    var target = pickTarget(x, y);
+    if (target) target.dispatchEvent(ev);
+    if (!ev.defaultPrevented && document.querySelector) {
+      var bg = document.querySelector('.blocklySvg .blocklyWorkspace > rect') ||
+        document.querySelector('.blocklyWorkspace > rect');
+      if (bg && bg !== target) {
+        var rect = bg.getBoundingClientRect ? bg.getBoundingClientRect() : null;
+        if (rect && x >= rect.left && x <= rect.right && y >= rect.top && y <= rect.bottom) {
+          bg.dispatchEvent(makeWheel(x, y, sx, sy, ev.deltaY));
+        }
+      }
+    }
+  }
+
+  function reset (suppressClicks) {
+    if (active && suppressClicks) suppressUntil = Date.now() + CLICK_SUPPRESS_MS;
+    active = false;
+    lastDist = 0;
+    pendingDist = 0;
+    firstTouch = null;
+  }
+
+  // When the first finger was not on the costume canvas, dispatch a synthetic
+  // touchcancel so paper.js clears dragging/mouseDown (belt and braces).
+  function cancelPendingStroke (t) {
+    if (!CANCEL_PENDING_STROKE || !t || !document.createEvent && typeof Event !== 'function') return;
+    try {
+      var ev = new Event('touchcancel', {bubbles: true, cancelable: true});
+      var point = {
+        clientX: t.clientX, clientY: t.clientY,
+        pageX: t.pageX || t.clientX, pageY: t.pageY || t.clientY,
+        screenX: t.screenX || t.clientX, screenY: t.screenY || t.clientY
+      };
+      Object.defineProperty(ev, 'touches', {value: []});
+      Object.defineProperty(ev, 'targetTouches', {value: []});
+      Object.defineProperty(ev, 'changedTouches', {value: [point]});
+      Object.defineProperty(ev, '__twSynthetic', {value: true});
+      var el = (document.elementFromPoint && document.elementFromPoint(t.clientX, t.clientY)) ||
+        document.body;
+      el.dispatchEvent(ev);
+    } catch (err) { /* fallback failure does not affect later blocking */ }
+  }
+
+  function blockSinglePointer (e) {
+    if (!BLOCK_SINGLE_POINTER) return;
+    if (!active && !draining && Date.now() >= suppressUntil) return;
+    if (e.__twSynthetic) return;
+    e.preventDefault();
+    e.stopPropagation();
+  }
+
+  function stopEvent (e) {
+    if (e.cancelable) e.preventDefault();
+    if (e.stopImmediatePropagation) e.stopImmediatePropagation();
+    else e.stopPropagation();
+  }
+
+  document.addEventListener('touchstart', function (e) {
+    if (e.__twSynthetic) return;
+
+    if (draining) { stopEvent(e); return; }   // no new finger may leak through
+    if (e.touches.length >= 3) {
+      dropPendingStart();
+      reset(false);                           // ignore three-finger system gestures
+      return;
+    }
+    if (e.touches.length === 1) {
+      firstTouch = {clientX: e.touches[0].clientX, clientY: e.touches[0].clientY};
+      if (GUARD_PAINT_START && isPaintCanvas(e.target) && e.cancelable &&
+          typeof Event === 'function') {
+        // Hold the costume-canvas start: paper.js plots a dot on touchstart.
+        // Decide replay / discard / commit after drag, second finger, or lift.
+        stopEvent(e);
+        pendingStart = snapshot(e);
+        pendingMoves = [];
+        return;
+      }
+      return;                                 // single finger passes through
+    }
+
+    // Second finger down = zoom mode
+    var guarded = !!pendingStart;             // was the start held by the guard?
+    dropPendingStart();                       // discard the held start, no replay
+    draining = true;
+    active = true;
+    lastDist = dist(e.touches[0], e.touches[1]);
+    pendingDist = 0;
+    if (!guarded) cancelPendingStroke(firstTouch || e.touches[0]);
+    stopEvent(e);
+  }, {capture: true, passive: false});
+
+  document.addEventListener('touchmove', function (e) {
+    if (e.__twSynthetic) return;
+
+    if (pendingStart) {
+      pendingMoves.push(snapshot(e));
+      var t0 = e.touches[0];
+      var moved = t0 && firstTouch &&
+        (Math.abs(t0.clientX - firstTouch.clientX) > MOVE_TOLERANCE ||
+         Math.abs(t0.clientY - firstTouch.clientY) > MOVE_TOLERANCE);
+      // Drag = drawing mode: replay start + buffered strokes, then stop guarding
+      if (moved) flushPendingStart();
+      stopEvent(e);                           // block native; replay already covers it
+      return;
+    }
+
+    if (draining && e.touches.length < 2) { stopEvent(e); return; }
+    if (e.touches.length < 2) return;
+    if (e.cancelable) e.preventDefault();
+    if (BLOCK_SINGLE_POINTER) stopEvent(e);
+
+    if (!active) {
+      active = true;
+      lastDist = dist(e.touches[0], e.touches[1]);
+      pendingDist = 0;
+      return;
+    }
+    var d = dist(e.touches[0], e.touches[1]);
+    pendingDist += d - lastDist;
+    lastDist = d;
+
+    if (Date.now() - lastDispatch < MIN_INTERVAL_MS) return;
+    var x = (e.touches[0].clientX + e.touches[1].clientX) / 2;
+    var y = (e.touches[0].clientY + e.touches[1].clientY) / 2;
+    var sx = (e.touches[0].screenX + e.touches[1].screenX) / 2;
+    var sy = (e.touches[0].screenY + e.touches[1].screenY) / 2;
+    dispatchZoom(x, y, sx, sy);
+  }, {capture: true, passive: false});
+
+  function onEnd (e) {
+    if (e.__twSynthetic) return;
+
+    // Decision = tap: commit the single dot now
+    if (pendingStart) {
+      commitTap();
+      stopEvent(e);                           // block native touchend and synthetic mouse events
+      return;
+    }
+
+    if (draining) {
+      if (e.touches && e.touches.length > 0) { stopEvent(e); return; }
+      if (Math.abs(pendingDist) >= MIN_DELTA_PX) {
+        var t = e.changedTouches && e.changedTouches[0];
+        if (t) dispatchZoom(t.clientX, t.clientY, t.screenX, t.screenY);
+      }
+      stopEvent(e);
+      draining = false;
+      reset(true);
+      return;
+    }
+
+    if (active && e.touches && e.touches.length >= 2) {
+      lastDist = dist(e.touches[0], e.touches[1]);
+      stopEvent(e);
+      return;
+    }
+    if (active && Math.abs(pendingDist) >= MIN_DELTA_PX) {
+      var t2 = (e.touches && e.touches[0]) || (e.changedTouches && e.changedTouches[0]);
+      if (t2) dispatchZoom(t2.clientX, t2.clientY, t2.screenX, t2.screenY);
+    }
+    if (active && e.cancelable) e.preventDefault();
+    reset(true);
+  }
+  document.addEventListener('touchend', onEnd, {capture: true, passive: false});
+  document.addEventListener('touchcancel', onEnd, {capture: true, passive: false});
+
+  ['mousedown', 'mousemove', 'mouseup', 'click', 'dblclick',
+    'pointerdown', 'pointermove', 'pointerup', 'pointercancel'].forEach(function (type) {
+    document.addEventListener(type, blockSinglePointer, true);
+  });
+
+  var style = document.createElement('style');
+  style.textContent = PAINT_CANVAS_SELECTOR + ' { touch-action: none; }';
+  if (document.head) document.head.appendChild(style);
+  else document.addEventListener('DOMContentLoaded', function () {
+    (document.head || document.documentElement).appendChild(style);
+  }, {once: true});
+
+};
