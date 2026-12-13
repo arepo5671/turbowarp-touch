@@ -1,0 +1,16 @@
+{
+  "editorOnly": true,
+  "noTranslations": true,
+  "name": "Touch Pinch Zoom",
+  "description": "Two-finger pinch zooms the blocks workspace on touch screens. On the costume canvas, a second finger enters zoom mode, a drag draws, and lifting without either commits a dot; staggered finger lifts leave no stray stroke.",
+  "userscripts": [
+    {
+      "url": "userscript.js"
+    }
+  ],
+  "settings": [],
+  "tags": [
+    "recommended"
+  ],
+  "enabledByDefault": true
+}
