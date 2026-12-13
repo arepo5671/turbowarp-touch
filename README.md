@@ -2,16 +2,7 @@ A fork of TurboWarp's `scratch-gui` with a built-in touch adaptation addon, pack
 
 ## Differences from upstream
 
-One addon is added: **Touch Pinch Zoom** (`touch-pinch-zoom`).
-
-- Two-finger pinch is converted into a `ctrlKey` wheel event on the Blockly workspace, so spreading zooms in and pinching zooms out.
-- On the costume canvas, a single-finger `touchstart` is held until one of three things happens:
-  - a second finger arrives -> zoom mode (the held start is discarded, nothing is drawn);
-  - the finger moves past 12px -> drawing mode (the start and buffered moves are replayed);
-  - the finger lifts -> one dot is committed at lift time.
-- A draining state blocks remaining single-finger touch events from the second finger down until every finger is up, so staggered lifts leave no stray stroke.
-
-Long-press right-click is provided by the Android WebView itself.
+One addon is added: Touch Pinch Zoom (`touch-pinch-zoom`). On the Blockly workspace and the costume canvas, a two-finger pinch is converted into a `ctrlKey` wheel event, so spreading zooms in and pinching zooms out.
 
 ## License
 
