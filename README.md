@@ -4,6 +4,8 @@ A fork of TurboWarp's `scratch-gui` with a built-in touch adaptation addon, pack
 
 One addon is added: Touch Pinch Zoom (`touch-pinch-zoom`). On the Blockly workspace and the costume canvas, a two-finger pinch is converted into a `ctrlKey` wheel event, so spreading zooms in and pinching zooms out.
 
+One extension is added: Virtual Controls (`virtual-controls.js`). Loaded as a custom extension, it lets a project create named virtual buttons and joysticks like Scratch variables; presses become keyboard events, so "when key pressed" and "key pressed?" blocks work, and layouts are saved inside the project.
+
 ## License
 
 TurboWarp's modifications to Scratch are licensed under the GNU General Public License v3.0. See LICENSE or https://www.gnu.org/licenses/ for details.
