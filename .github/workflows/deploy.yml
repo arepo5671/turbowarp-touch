@@ -1,6 +1,10 @@
 name: Build scratch-gui
 
-on: [push, workflow_dispatch]
+on:
+  push:
+    paths-ignore:
+      - 'static/extensions/**'
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -102,8 +106,11 @@ jobs:
           t = p.read_text()
           if "tag: 'touch'" not in t:
               t = t.replace("    {tag: 'tw', intlLabel: APP_NAME}\n",
-                  "    {tag: 'tw', intlLabel: APP_NAME},\n    {tag: 'touch', intlLabel: '触屏'}\n", 1)
+                  "    {tag: 'tw', intlLabel: APP_NAME},\n    {tag: 'touch', intlLabel: 'Touchscreen'}\n", 1)
               assert "tag: 'touch'" in t, 'could not add touch tag'
+              p.write_text(t)
+          elif "{tag: 'touch', intlLabel: '触屏'}" in t:
+              t = t.replace("{tag: 'touch', intlLabel: '触屏'}", "{tag: 'touch', intlLabel: 'Touchscreen'}", 1)
               p.write_text(t)
 
           p = root / 'src/lib/libraries/extensions/index.jsx'
@@ -158,7 +165,7 @@ jobs:
           if icon.exists():
               icon.unlink()
           assert (root / 'static/extensions/virtual-controls.js').exists(), 'static/extensions/virtual-controls.js missing'
-          print(f'Registered Touchscreen addon group + Virtual Controls at {base}/extensions/ (gallery default icon)')
+          print(f'Registered Touchscreen addon group + Virtual Controls at {base}/extensions/ (gallery default icon, English category)')
           PY
       - run: npm install
       - run: NODE_ENV=production ROUTING_STYLE=hash npm run build
