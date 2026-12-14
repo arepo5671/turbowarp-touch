@@ -32,6 +32,7 @@ jobs:
           owner, repo = os.environ.get('SITE_REPO', 'arepo5671/turbowarp-touch').split('/')
           base = f'https://{owner}.github.io/{repo}'
           ext_url = f'{base}/extensions/virtual-controls.js'
+          default_icon = 'https://extensions.turbowarp.org/images/unknown.svg'
 
           # ---------- Part 1: touch-pinch-zoom addon in a dedicated Touchscreen group ----------
           folder = root / 'src/addons/addons/touch-pinch-zoom'
@@ -111,19 +112,28 @@ jobs:
                   name: 'Virtual Controls',
                   extensionId: 'virtualcontrols',
                   extensionURL: '__EXT_URL__',
+                  iconURL: '__ICON_URL__',
                   description: 'Add on-screen buttons and joysticks that press keys on touch screens.',
                   tags: ['touch'],
                   incompatibleWithScratch: true,
                   featured: true
               },
-          '''.replace('__EXT_URL__', ext_url)
+          '''.replace('__EXT_URL__', ext_url).replace('__ICON_URL__', default_icon)
           if "extensionId: 'virtualcontrols'" not in t:
               marker = 'export default [\n'
               assert marker in t
               t = t.replace(marker, marker + lib_entry, 1)
           else:
               t = re.sub(r"extensionURL: '[^']*virtual-controls\.js'", f"extensionURL: '{ext_url}'", t)
-              t = re.sub(r"\s*iconURL: 'https?://[^']*virtual-controls\.svg',\n", '\n', t)
+              m = re.search(r"(    \{\n        name: 'Virtual Controls',[\s\S]*?\n    \},)", t)
+              assert m, 'Virtual Controls library entry not found'
+              block = m.group(1)
+              if re.search(r"\n\s*iconURL: [^\n]+,", block):
+                  block = re.sub(r"\n\s*iconURL: [^\n]+,", f"\n        iconURL: '{default_icon}',", block)
+              else:
+                  block = block.replace(f"        extensionURL: '{ext_url}',",
+                      f"        extensionURL: '{ext_url}',\n        iconURL: '{default_icon}',")
+              t = t[:m.start(1)] + block + t[m.end(1):]
           p.write_text(t)
 
           # Unsandboxed extension: our own origin must be trusted, otherwise it runs in an iframe.
@@ -142,12 +152,13 @@ jobs:
                       '    // Trust our own bundled extensions (unsandboxed).\n' + trust_line, 1)
               p.write_text(t)
 
-          # No custom icon: the library item falls back to the default extension icon.
+          # Use the same default icon the official extension gallery uses for image-less
+          # extensions. No local SVG files are generated or bundled.
           icon = root / 'static/extensions/virtual-controls.svg'
           if icon.exists():
               icon.unlink()
           assert (root / 'static/extensions/virtual-controls.js').exists(), 'static/extensions/virtual-controls.js missing'
-          print(f'Registered Touchscreen addon group + Virtual Controls at {base}/extensions/ (no custom icon)')
+          print(f'Registered Touchscreen addon group + Virtual Controls at {base}/extensions/ (gallery default icon)')
           PY
       - run: npm install
       - run: NODE_ENV=production ROUTING_STYLE=hash npm run build
