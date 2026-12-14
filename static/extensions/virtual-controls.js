@@ -22,6 +22,8 @@
   var REPEAT_INTERVAL_MS = 33;
   // A tap must stay down long enough for the VM to sample at least one frame.
   var MIN_HOLD_MS = 60;
+  // Keep the reporter visible across several VM ticks after a very short tap.
+  var MIN_OUTPUT_DISPLAY_MS = 150;
 
   var KEY_ALIASES = {
     'space': ' ',
@@ -86,6 +88,13 @@
   function pointerIdOf (e) {
     return e && e.pointerId !== undefined && e.pointerId !== null ? e.pointerId : null;
   }
+
+  function isAndroidWebView () {
+    var ua = window.navigator && window.navigator.userAgent || '';
+    return /Android/i.test(ua) &&
+      (/\bwv\b/i.test(ua) || /Version\/[\d.]+.*Chrome\/[\d.]+.*Mobile Safari/i.test(ua));
+  }
+  var ANDROID_WEBVIEW = isAndroidWebView();
 
   // Blockly.FlyoutButton sizes itself from its text (Field.getCachedWidth +
   // 2 * MARGIN), so "Create a Button" and "Create a Joystick" would be
@@ -215,13 +224,104 @@
     }
   }
 
+  // A Scratch variable ellipse is a FieldVariableGetter, not a FieldDropdown.
+  // Subclass that exact field so the renderer, XML serializer and context menu
+  // treat our reporter the same way, with the control's slot as its value and
+  // the visible name as its text. No post-render patching of a dropdown is
+  // involved: the field has no box, arrow, arrow width, argument-type styling
+  // or click editor from the moment it is constructed.
+  function makeControlNameFieldClass (B) {
+    var G = B.FieldVariableGetter;
+    var Field = B.Field;
+    function C (slot) {
+      var value = String(slot == null ? '' : slot);
+      G.call(this, slotName(value), '', '');
+      this.value_ = value;
+      this.text_ = slotName(value);
+    }
+    C.prototype = Object.create(G.prototype);
+    C.prototype.constructor = C;
+    C.prototype.init = function () {
+      if (this.fieldGroup_) return;
+      this.setText(slotName(this.value_));
+      Field.prototype.init.call(this);
+    };
+    C.prototype.getValue = function () { return this.value_; };
+    C.prototype.setValue = function (slot) {
+      var value = String(slot == null ? '' : slot);
+      if (value === this.value_) return;
+      var E = B.Events;
+      if (this.sourceBlock_ && E && E.isEnabled && E.isEnabled() &&
+          (E.BlockChange || E.Change)) {
+        var Change = E.BlockChange || E.Change;
+        E.fire(new Change(this.sourceBlock_, 'field', this.name, this.value_, value));
+      }
+      this.value_ = value;
+      this.setText(slotName(value));
+    };
+    // Serialize as a plain <field name="CONTROL">slot</field>, like any other
+    // extension field, instead of looking up a Blockly variable model.
+    C.prototype.referencesVariables = function () { return false; };
+    C.prototype.getVariable = function () { return null; };
+    return C;
+  }
+
+  function initFieldOnRenderedBlock (f) {
+    if (f && typeof f.init === 'function' && !f.fieldGroup_) {
+      try { f.init(); } catch (e) { /* ignore */ }
+    }
+  }
+
+  // A variable reporter is centered because its block JSON has
+  // "lastDummyAlign0": "CENTRE" (blocks_vertical/data.js). Extension
+  // reporters have no such alignment, and BlockSvg.render adds a GRID_UNIT
+  // offset for isScratchExtension reporters. Reproduce the variable layout.
+  function makeVariableStyle (block, align, C) {
+    block.isScratchExtension = false;
+    if (typeof align === 'number' && block.inputList.length) {
+      block.inputList[0].align = align;
+    }
+    if (!C) return;
+    for (var i = 0; i < block.inputList.length; i++) {
+      var row = block.inputList[i].fieldRow;
+      for (var j = 0; j < row.length; j++) {
+        var old = row[j];
+        if (!old || old.name !== 'CONTROL' || old instanceof C) continue;
+        var f = new C(String(old.getValue ? old.getValue() : old.value_ || ''));
+        f.name = 'CONTROL';
+        if (f.setSourceBlock) f.setSourceBlock(block);
+        else f.sourceBlock_ = block;
+        row[j] = f;
+      }
+    }
+  }
+
+  function canvasVisible (c) {
+    try {
+      var r = c && c.getBoundingClientRect && c.getBoundingClientRect();
+      return !!(r && r.width > 0 && r.height > 0);
+    } catch (e) { return false; }
+  }
+
   function findStageCanvas () {
     var vm = Scratch.vm;
     var runtime = vm && vm.runtime;
     var renderer = (runtime && runtime.renderer) || (vm && vm.renderer);
     var canvas = renderer && (renderer.canvas || renderer._canvas);
-    if (canvas && canvas.isConnected !== false) return canvas;
-    return document.querySelector('[class*="stage"] canvas, canvas') || null;
+    // Switching to the project page keeps the editor's DOM around but hidden.
+    // A detached or zero-sized renderer canvas must not become the host.
+    if (canvas && canvas.isConnected !== false && canvasVisible(canvas)) return canvas;
+    var list = document.querySelectorAll ?
+      document.querySelectorAll('[class*="stage"] canvas, canvas') : [];
+    var stale = null;
+    for (var i = 0; i < list.length; i++) {
+      var c = list[i];
+      if (c && c.isConnected === false) continue;
+      if (canvasVisible(c)) return c;
+      if (!stale) stale = c;
+    }
+    if (stale) return stale;
+    return canvas && canvas.isConnected !== false ? canvas : null;
   }
 
   // Scratch coordinate space: origin at the stage center, y increases upward.
@@ -264,12 +364,22 @@
       this.flyoutValues = {}; // control name -> {x, y}
       this.flyoutHooked = null;
       this.activePointers = {}; // observed pointers, never used to end a session
+      this.activeTouches = {}; // touch identifier -> last native touch point
       this.sessions = {}; // pointerId -> {end, move, el, wantsMove, lastX, lastY}
       this._restoring = false;
       this._savedSig = '';
       this._restoredSig = '';
+      this._tick = 0;
+      this._flyoutDirty = true;
+      this._connectReflow = [];
+      this._connectReflowRaf = 0;
       var self = this;
 
+      // Block definitions and the first flyout are created as soon as the
+      // extension is registered. Install the block/field hooks synchronously;
+      // waiting for the first animation frame leaves those blocks with the
+      // original dropdown rendering forever.
+      this.installControlNameField();
       this.installProjectHooks();
       var runtime = Scratch.vm && Scratch.vm.runtime;
       if (runtime && typeof runtime.on === 'function') {
@@ -279,10 +389,22 @@
       // The flyout may not exist yet, and TurboWarp can rebuild it later.
       // Keep the extension's toolbox hook installed without blocking anything.
       var hookLoop = function () {
+        self._tick++;
         try {
+          // Second, independent chain: a view switch can unmount the stage
+          // host entirely. Re-attach the layer when the canvas comes back.
+          if (self._tick % 6 === 0) self.ensureLayer();
           self.ensureFlyoutHook();
-          self.removeStaleMonitors();
-          self.installLabelAppearance();
+          // Block definitions can be registered after this extension loaded.
+          try { self.installControlNameField(); } catch (e) { /* ignore */ }
+          var sweep = self._tick % 120 === 0;
+          if (self._flyoutDirty) {
+            self.syncFlyoutDefaults();
+            self._flyoutDirty = false;
+            self.fixExistingLabelBlocks();
+          }
+          if (sweep) self.fixExistingLabelBlocks();
+          if (sweep) self.removeStaleMonitors();
         } catch (e) { /* keep the loop alive */ }
         self._hookRaf = requestAnimationFrame(hookLoop);
       };
@@ -295,6 +417,9 @@
       // A project may finish loading after an extension loaded from its own
       // extensionURLs, so try once now and again on PROJECT_LOADED.
       this.restoreFromStorage();
+      // The sync loop is permanent: it must survive a project-page view that
+      // removes the stage DOM, otherwise nothing restarts it on the way back.
+      this.startSync();
     }
 
     /* ---------- project persistence ---------- */
@@ -606,7 +731,12 @@
         var origShow = flyout.show;
         flyout.show = function (xmlList) {
           self._lastXmlList = xmlList ? xmlList.slice() : null;
-          return origShow.call(this, self.addCreateButtons(xmlList, this));
+          self._flyoutDirty = true;
+          var result = origShow.call(this, self.addCreateButtons(xmlList, this));
+          // Blocks in a freshly populated flyout were just constructed; bring
+          // them onto the variable reporter's layout immediately.
+          try { self.fixExistingLabelBlocks(); } catch (e) { /* ignore */ }
+          return result;
         };
         flyout._vcShowWrapped = true;
       }
@@ -614,14 +744,24 @@
           this.flyoutHooked.ws !== fws) {
         this.registerCallbacks(flyout);
         if (fws && typeof fws.addChangeListener === 'function') {
-          fws.addChangeListener(function () { self.syncFlyoutDefaults(); });
+          fws.addChangeListener(function () {
+            // A rebuilt flyout must show the saved coordinates immediately.
+            self.syncFlyoutDefaults();
+            self._flyoutDirty = false;
+          });
         }
         this.flyoutHooked = {flyout: flyout, ws: fws};
       }
       // These are optional enhancements. A version difference that makes
       // either throw must never break the create buttons or the rAF loop.
+      // Connecting a freshly built reporter to an input makes the parent
+      // compute its connection from the child's previous width. One render
+      // of the child bubbles up the parent chain and settles it. This is
+      // driven by the move/create event, not a per-frame scan.
+      try { this.installConnectionReflow(); } catch (e) { /* ignore */ }
       try { this.installCheckboxHooks(flyout); } catch (e) { /* ignore */ }
       try { this.installButtonWidthHook(); } catch (e) { /* ignore */ }
+      try { this.installControlNameField(); } catch (e) { /* ignore */ }
       try { this.installContextMenu(); } catch (e) { /* ignore */ }
     }
 
@@ -782,6 +922,7 @@
       var ws = workspace();
       var flyout = ws && ws.getFlyout && ws.getFlyout();
       if (flyout && this._lastXmlList && typeof flyout.show === 'function') {
+        this._flyoutDirty = true;
         try { flyout.show(this._lastXmlList.slice()); } catch (e) { /* ignore */ }
       }
     }
@@ -891,51 +1032,214 @@
       F.prototype.addTextSvg = wrapped;
     }
 
-    // A reporter whose only field is a dropdown still draws the dropdown's
-    // rounded box and arrow. Hide both so the ellipse shows just the name,
-    // the way a variable reporter does. This runs after FieldDropdown.init()
-    // has created the SVG elements.
-    installLabelAppearance () {
+    // Blockly creates a translucent insertion marker (a cloned block) while
+    // a block is dragged, and disposes it on drop. Treat it as transient:
+    // never re-init its fields, never render it, never queue a reflow for it.
+    isInsertionMarkerBlock (block) {
+      return !!(block && block.isInsertionMarker &&
+        typeof block.isInsertionMarker === 'function' &&
+        block.isInsertionMarker());
+    }
+
+    isWorkspaceDragging (ws) {
+      if (ws && typeof ws.isDragging === 'function' && ws.isDragging()) return true;
+      var B = window.Blockly;
+      return !!(B && B.Gesture && B.Gesture.inProgress && B.Gesture.inProgress());
+    }
+
+    installConnectionReflow () {
+      var ws = workspace();
+      var self = this;
+      if (!ws || ws._vcConnectReflowHooked ||
+          typeof ws.addChangeListener !== 'function') return;
+      ws._vcConnectReflowHooked = true;
+      ws.addChangeListener(function (event) {
+        if (!event || (event.type !== 'move' && event.type !== 'create') ||
+            !event.blockId || typeof ws.getBlockById !== 'function') return;
+        if (self.isWorkspaceDragging(ws)) return;
+        var block = ws.getBlockById(event.blockId);
+        if (self.isInsertionMarkerBlock(block)) return;
+        if (block) self.queueConnectionReflow(block);
+        // A reporter may be connected to a parent whose own block id is the
+        // one carried by the event (e.g. an undo/redo create).
+        if (block && block.outputConnection &&
+            block.outputConnection.targetConnection &&
+            block.outputConnection.targetConnection.getSourceBlock) {
+          self.queueConnectionReflow(
+            block.outputConnection.targetConnection.getSourceBlock());
+        }
+      });
+    }
+
+    queueConnectionReflow (block) {
+      if (!block || block._vcConnectReflowDone ||
+          this.isInsertionMarkerBlock(block) ||
+          this.isWorkspaceDragging(workspace()) ||
+          LABEL_TYPES.indexOf(String(block.type || '')) === -1) return;
+      var out = block.outputConnection;
+      if (!out || !out.targetConnection) return;
+      if (this._connectReflow.indexOf(block) === -1) this._connectReflow.push(block);
+      if (this._connectReflowRaf) return;
+      var self = this;
+      this._connectReflowRaf = requestAnimationFrame(function () {
+        self._connectReflowRaf = 0;
+        self.flushConnectionReflow();
+      });
+    }
+
+    flushConnectionReflow () {
+      if (!this._connectReflow.length) return;
+      if (this.isWorkspaceDragging(workspace())) {
+        var self = this;
+        if (!this._connectReflowRaf) {
+          this._connectReflowRaf = requestAnimationFrame(function () {
+            self._connectReflowRaf = 0;
+            self.flushConnectionReflow();
+          });
+        }
+        return;
+      }
+      var B = window.Blockly;
+      var dd = B && B.DropDownDiv;
+      // render() closes an open dropdown without its onHide callback, which
+      // leaves another dropdown stuck in its selected state. Wait it out.
+      if (dd && typeof dd.isVisible === 'function' && dd.isVisible()) {
+        var self = this;
+        if (!this._connectReflowRaf) {
+          this._connectReflowRaf = requestAnimationFrame(function () {
+            self._connectReflowRaf = 0;
+            self.flushConnectionReflow();
+          });
+        }
+        return;
+      }
+      var pending = this._connectReflow.slice();
+      this._connectReflow.length = 0;
+      for (var i = 0; i < pending.length; i++) {
+        var b = pending[i];
+        b._vcConnectReflowDone = true;
+        if (typeof b.render === 'function') {
+          try { b.render(true); } catch (e) { /* ignore */ }
+        }
+      }
+    }
+
+    installControlNameField () {
+      var B = window.Blockly;
+      if (!B || !B.Blocks) return;
+      // The plain-Field init hook must be installed even when the block
+      // definitions are not registered yet: the first flyout can be built
+      // before any animation frame runs.
+      var hasDefs = LABEL_TYPES.some(function (t) { return !!B.Blocks[t]; });
+      this.installPlainDropdownInit();
+      var C = null;
+      if (B.FieldVariableGetter && B.Field && B.Field.prototype.init &&
+          !this._controlNameFieldClass) {
+        try { this._controlNameFieldClass = makeControlNameFieldClass(B); } catch (e) { /* ignore */ }
+      }
+      C = this._controlNameFieldClass;
+      if (!hasDefs) return;
+      var align = B.ALIGN_CENTRE;
+      LABEL_TYPES.forEach(function (type) {
+        var def = B.Blocks[type];
+        if (!def || def._vcNameFieldBlock || typeof def.init !== 'function') return;
+        def._vcNameFieldBlock = true;
+        var orig = def.init;
+        def.init = function () {
+          orig.call(this);
+          makeVariableStyle(this, align, C);
+        };
+      });
+    }
+
+    installPlainDropdownInit () {
+      var B = window.Blockly;
+      var F = B && B.FieldDropdown;
+      if (!F || !F.prototype || typeof F.prototype.init !== 'function' ||
+          F.prototype.init._vcPlainWrapped) return;
+      var orig = F.prototype.init;
+      var wrapped = function () {
+        var block = this.sourceBlock_;
+        var isName = block && LABEL_TYPES.indexOf(String(block.type || '')) !== -1 &&
+          block.getField && block.getField('CONTROL') === this;
+        if (!isName) return orig.call(this);
+        if (this.fieldGroup_) return;
+        this.EDITABLE = false;
+        // updateWidth() only reserves arrow space when positionArrow exists.
+        this.positionArrow = undefined;
+        this.showEditor_ = function () {};
+        this.className_ = 'blocklyText';
+        this.argType_ = null;
+        B.Field.prototype.init.call(this);
+        this._vcPlainField = true;
+      };
+      wrapped._vcPlainWrapped = true;
+      F.prototype.init = wrapped;
+    }
+
+    // Bring one reporter block onto the variable reporter's layout path.
+    fixLabelBlock (block, align, C) {
+      if (!block || block._vcNameFixed || this.isInsertionMarkerBlock(block)) return;
+      var f = block.getField && block.getField('CONTROL');
+      if (!f) return;
+      var replaced = false;
+      if (C && !(f instanceof C)) {
+        replaced = true;
+        var fresh = new C(String(f.getValue ? f.getValue() : f.value_ || ''));
+        fresh.name = 'CONTROL';
+        if (fresh.setSourceBlock) fresh.setSourceBlock(block);
+        else fresh.sourceBlock_ = block;
+        for (var i = 0; i < block.inputList.length; i++) {
+          var row = block.inputList[i].fieldRow;
+          for (var j = 0; j < row.length; j++) if (row[j] === f) row[j] = fresh;
+        }
+        f = fresh;
+      } else {
+        // Neutralize a dropdown that was already rendered with its box and
+        // arrow; the next render_() centers the text at width / 2.
+        if (f.box_) f.box_.style.display = 'none';
+        if (f.arrow_) f.arrow_.style.display = 'none';
+        f.positionArrow = undefined;
+        f.showEditor_ = function () {};
+        f.className_ = 'blocklyText';
+        f.argType_ = null;
+        if (f.textElement_ && f.textElement_.setAttribute) {
+          f.textElement_.setAttribute('class', 'blocklyText');
+        }
+      }
+      block.isScratchExtension = false;
+      if (typeof align === 'number' && block.inputList.length) {
+        block.inputList[0].align = align;
+      }
+      block._vcNameFixed = true;
+      if (replaced) initFieldOnRenderedBlock(f);
+      if (typeof f.render_ === 'function') { try { f.render_(); } catch (e) { /* ignore */ } }
+      if (typeof block.render === 'function') { try { block.render(); } catch (e) { /* ignore */ } }
+    }
+
+    fixExistingLabelBlocks () {
+      var B = window.Blockly;
+      var align = B && B.ALIGN_CENTRE;
+      var C = this._controlNameFieldClass;
+      var ws = workspace();
+      if (this.isWorkspaceDragging(ws)) return;
+      // fixLabelBlock renders the block; render() closes an open dropdown
+      // without its onHide callback and can leave another field in its
+      // selected state. Wait for a later dirty/sweep pass instead.
+      var dd = B && B.DropDownDiv;
+      if (dd && typeof dd.isVisible === 'function' && dd.isVisible()) return;
       var targets = [];
       var fws = this.flyoutWorkspace();
-      var ws = workspace();
       if (fws && typeof fws.getAllBlocks === 'function') targets.push(fws);
       if (ws && ws !== fws && typeof ws.getAllBlocks === 'function') targets.push(ws);
       for (var t = 0; t < targets.length; t++) {
         var blocks = targets[t].getAllBlocks();
         for (var i = 0; i < blocks.length; i++) {
           var b = blocks[i];
-          if (!b || LABEL_TYPES.indexOf(String(b.type || '')) === -1) continue;
-          var f = b.getField && b.getField('CONTROL');
-          if (!f || f._vcLabelStyled || !f.box_ || !f.arrow_) continue;
-          // Never touch a field owned by another block (e.g. the DIRECTION
-          // dropdown of setJoystickKey), even if getField is overridden.
-          if (!f.sourceBlock_ || LABEL_TYPES.indexOf(String(f.sourceBlock_.type || '')) === -1 ||
-              b.getField('CONTROL') !== f) continue;
-          if (f.box_.parentNode && f.fieldGroup_ &&
-              f.box_.parentNode !== f.fieldGroup_) continue;
-          f.box_.style.display = 'none';
-          f.arrow_.style.display = 'none';
-          // Do not reserve the arrow's width, and do not open a dropdown on
-          // click: like a variable reporter, only the context menu remains.
-          f.positionArrow = function () { return 0; };
-          f.showEditor_ = function () {};
-          f._vcLabelStyled = true;
-          // FieldDropdown.init() already ran Field.render_() with the real
-          // arrow width, so the text sits left of center to make room for the
-          // arrow. Now that the arrow is hidden, recompute centering with
-          // arrowWidth_ = 0, otherwise a blank gap stays on the right.
-          // f.render_() only repositions the text and the (hidden) box; it
-          // does not touch DropDownDiv.
-          try { f.render_(); } catch (e) { /* keep the label usable */ }
-          // Redraw the block path at the new field width, but never while a
-          // dropdown is open: b.render() can close DropDownDiv without its
-          // onHide callback and leave other dropdowns in the selected state.
-          var dd = window.Blockly && window.Blockly.DropDownDiv;
-          if (b.render && !(dd && dd.isVisible && dd.isVisible())) {
-            try { b.render(); } catch (e) { /* ignore */ }
+          if (b && LABEL_TYPES.indexOf(String(b.type || '')) !== -1) {
+            this.fixLabelBlock(b, align, C);
+            this.queueConnectionReflow(b);
           }
-
         }
       }
     }
@@ -1021,10 +1325,10 @@
       if (!canvas || !canvas.parentElement) return null;
       var host = canvas.parentElement;
       if (this.layer && this.layer.parentNode === host && this.inner) return this.layer;
-      // Fullscreen switches replace the stage canvas, so drop the stale layer
-      // before rebuilding on the new host.
+      // Fullscreen and project-page switches replace or unmount the stage
+      // canvas. Remove the stale layer but keep the control elements: they
+      // are moved into the new inner box below.
       if (this.layer && this.layer.parentNode) this.layer.parentNode.removeChild(this.layer);
-      this.stopSync();
 
       var layer = document.createElement('div');
       layer.setAttribute('data-virtual-controls', '');
@@ -1052,7 +1356,6 @@
       var self = this;
       Object.keys(this.controls).forEach(function (n) { inner.appendChild(self.controls[n].el); });
       this.sync();
-      this.startSync();
       return layer;
     }
 
@@ -1078,6 +1381,12 @@
         if (this._ro) {
           try { this._ro.disconnect(); } catch (e) { /* ignore */ }
           try { this._ro.observe(canvas); } catch (e) { /* ignore */ }
+        } else if (typeof ResizeObserver === 'function') {
+          try {
+            var self = this;
+            this._ro = new ResizeObserver(function () { self.sync(); });
+            this._ro.observe(canvas);
+          } catch (e) { this._ro = null; }
         }
       }
       if (!this.baseW) { this.baseW = cr.width; this.baseH = cr.height; }
@@ -1132,10 +1441,10 @@
       // getBoundingClientRect also changes when the stage is scaled by a CSS
       // transform, which a ResizeObserver does not report.
       var loop = function () {
-        if (!self._syncing || !self.layer || !self.layer.parentNode) {
-          self.stopSync();
-          return;
-        }
+        if (!self._syncing) return;
+        // Never end this loop because the layer was unmounted: a project-page
+        // view does exactly that, and no other code would restart it later.
+        try { self.ensureLayer(); } catch (e) { /* keep the loop alive */ }
         self.sync();
         self._raf = requestAnimationFrame(loop);
       };
@@ -1167,17 +1476,37 @@
 
     /* ---------- pointer handling ---------- */
 
-    // One source of truth per control: the pointer that is captured to its
-    // element. setPointerCapture makes the browser deliver every move and up
-    // for that pointer straight to the element, regardless of what the
-    // second finger is doing or which React handler stops propagation.
-    // There is no mirrored bookkeeping, no coordinate guessing, no watchdog
-    // and no global "no fingers left" inference: nothing outside a control
-    // can end another control's session.
+    // Route pointer events by their exact ID at document capture, so control
+    // sessions do not depend on which element receives a later move or up.
     installPointerTracker () {
       var self = this;
-      // Exact-id forwarding only, as a fallback for shells that do not
-      // honour pointer capture. An event without a matching id is ignored.
+      var touchFallback = ANDROID_WEBVIEW;
+      if (touchFallback) {
+        document.addEventListener('touchstart', function (e) {
+          var changed = e.changedTouches || [];
+          for (var i = 0; i < changed.length; i++) {
+            var touch = changed[i];
+            self.activeTouches[String(touch.identifier)] = {
+              identifier: touch.identifier,
+              target: touch.target || e.target,
+              x: touch.clientX,
+              y: touch.clientY
+            };
+          }
+        }, true);
+        document.addEventListener('touchmove', function (e) {
+          var changed = e.changedTouches || [];
+          for (var i = 0; i < changed.length; i++) {
+            var touch = changed[i];
+            var active = self.activeTouches[String(touch.identifier)];
+            if (!active) continue;
+            active.x = touch.clientX;
+            active.y = touch.clientY;
+          }
+        }, true);
+      }
+      // Exact-id forwarding also handles events whose target moved outside
+      // the originating control. An event without a matching ID is ignored.
       function forward (e) {
         var id = pointerIdOf(e);
         var s = id !== null && self.sessions[id];
@@ -1195,9 +1524,62 @@
           try { s.end(); } catch (err) { /* ignore */ }
         }
       }
+      window.addEventListener('pointerdown', function (e) {
+        if (e.pointerType === 'touch' && ANDROID_WEBVIEW) return;
+        var target = e.target;
+        while (target && !target._vcBeginPointer) target = target.parentNode;
+        if (target) target._vcBeginPointer(e);
+      }, true);
       ['pointermove', 'pointerup', 'pointercancel'].forEach(function (t) {
-        document.addEventListener(t, forward, true);
+        window.addEventListener(t, forward, true);
       });
+      function finishTouch (e) {
+        var changed = e.changedTouches || [];
+        for (var i = 0; i < changed.length; i++) {
+          var touch = changed[i];
+          var touchId = String(touch.identifier);
+          var sessions = Object.keys(self.sessions);
+          var matchedById = false;
+          if (touchFallback) {
+            sessions.forEach(function (id) {
+              var s = self.sessions[id];
+              if (s.touchId === touchId) {
+                matchedById = true;
+                s.end();
+              }
+            });
+          }
+          if (!matchedById && touch.target) {
+            sessions.forEach(function (id) {
+              var s = self.sessions[id];
+              if (!s || !s.el ||
+                  (s.el !== touch.target && !(s.el.contains && s.el.contains(touch.target)))) return;
+              if (!touchFallback) {
+                s.end();
+                return;
+              }
+              var linkedTouch = s.touchId && self.activeTouches[s.touchId];
+              var linkedTarget = linkedTouch && linkedTouch.target;
+              var linkedToThisControl = linkedTarget &&
+                (s.el === linkedTarget || (s.el.contains && s.el.contains(linkedTarget)));
+              var linkedStillDown = false;
+              var active = e.touches || [];
+              for (var j = 0; linkedToThisControl && j < active.length; j++) {
+                if (String(active[j].identifier) === String(linkedTouch.identifier)) {
+                  linkedStillDown = true;
+                  break;
+                }
+              }
+              if (!linkedStillDown) s.end();
+            });
+          }
+          delete self.activeTouches[touchId];
+        }
+      }
+      // Some mobile browsers lose pointer-up for a captured touch; the native
+      // touch end still identifies the control that originally received it.
+      window.addEventListener('touchend', finishTouch, true);
+      window.addEventListener('touchcancel', finishTouch, true);
     }
 
     endSession (id) {
@@ -1232,19 +1614,40 @@
       el.addEventListener('contextmenu', function (e) {
         if (self.isEditorLayout()) e.preventDefault();
       });
-      el.addEventListener('pointerdown', function (down) {
+      function beginPointer (down) {
         down.preventDefault();
         down.stopPropagation();
         // A control is driven by exactly one finger. A second finger on the
         // same control, on another control, on the stage or outside the
         // stage cannot create or end any session here.
-        if (el._vcActivePid !== undefined) return;
+        if (el._vcActivePid !== undefined) {
+          if (!ANDROID_WEBVIEW) return;
+          var previous = self.sessions[String(el._vcActivePid)];
+          if (!previous || !previous.touchId ||
+              self.activeTouches[previous.touchId]) return;
+          previous.end();
+        }
         var editor = self.isEditorLayout();
         var pid = down.pointerId === undefined ? -1 : down.pointerId;
-        el._vcActivePid = pid;
-        if (pid !== -1) self.activePointers[pid] = true;
         var sx = down.clientX || 0;
         var sy = down.clientY || 0;
+        var matchedTargetTouch = null;
+        var targetDistance = Infinity;
+        Object.keys(self.activeTouches).forEach(function (id) {
+          var touch = self.activeTouches[id];
+          var targetMatches = touch.target &&
+            (el === touch.target || (el.contains && el.contains(touch.target)));
+          var dx = touch.x - sx;
+          var dy = touch.y - sy;
+          var distance = Math.sqrt(dx * dx + dy * dy);
+          if (targetMatches && distance < targetDistance) {
+            matchedTargetTouch = touch;
+            targetDistance = distance;
+          }
+        });
+        var matchedTouch = matchedTargetTouch;
+        el._vcActivePid = pid;
+        if (pid !== -1) self.activePointers[pid] = true;
         var state = 'active';
         var active = startActive(down);
         var timer = 0;
@@ -1320,6 +1723,8 @@
           state = 'done';
           active = null;
           clearTimeout(timer);
+          var session = self.sessions[key];
+          if (session && session.touchId) delete self.activeTouches[session.touchId];
           delete self.sessions[key];
           delete self.activePointers[pid];
           el._vcActivePid = undefined;
@@ -1327,7 +1732,7 @@
           el.removeEventListener('pointerup', onEnd);
           el.removeEventListener('pointercancel', onEnd);
           el.removeEventListener('lostpointercapture', onLost);
-          if (pid !== -1 && el.releasePointerCapture) {
+          if (!down._vcTouch && pid !== -1 && el.releasePointerCapture) {
             try { el.releasePointerCapture(pid); } catch (e) { /* ignore */ }
           }
         }
@@ -1342,6 +1747,9 @@
         if (pid !== -1) {
           self.sessions[key] = {
             end: finish, move: handleMove, el: el,
+            touchId: down._vcTouch ? String(down.touchIdentifier) :
+              (matchedTouch ? String(matchedTouch.identifier) : null),
+            touchFallback: !!down._vcTouch,
             wantsMove: !!(active && active.move),
             lastX: sx, lastY: sy
           };
@@ -1350,14 +1758,41 @@
         el.addEventListener('pointerup', onEnd);
         el.addEventListener('pointercancel', onEnd);
         el.addEventListener('lostpointercapture', onLost);
-        // The browser now routes this pointer's entire lifetime to el, even
-        // when TurboWarp's React root stops propagation or a second finger
-        // lands somewhere else.
-        if (pid !== -1 && el.setPointerCapture) {
+        if (!down._vcTouch && pid !== -1 && el.setPointerCapture) {
           try { el.setPointerCapture(pid); } catch (e) { /* ignore */ }
         }
         if (editor) timer = setTimeout(beginDrag, LONG_PRESS_MS);
-      });
+      }
+
+      el._vcBeginPointer = beginPointer;
+      if (ANDROID_WEBVIEW) el.addEventListener('touchstart', function (e) {
+        var touch = e.changedTouches && e.changedTouches[0];
+        if (!touch) return;
+        beginPointer({
+          _vcTouch: true,
+          pointerId: 'touch:' + touch.identifier,
+          touchIdentifier: touch.identifier,
+          clientX: touch.clientX,
+          clientY: touch.clientY,
+          preventDefault: function () {},
+          stopPropagation: function () {}
+        });
+      }, {passive: true});
+      if (ANDROID_WEBVIEW) el.addEventListener('touchmove', function (e) {
+        var changed = e.changedTouches || [];
+        for (var i = 0; i < changed.length; i++) {
+          var touchId = String(changed[i].identifier);
+          Object.keys(self.sessions).some(function (id) {
+            var session = self.sessions[id];
+            if (session.el !== el || session.touchId !== touchId || !session.touchFallback) return false;
+            e.preventDefault();
+            session.lastX = changed[i].clientX;
+            session.lastY = changed[i].clientY;
+            session.move({clientX: changed[i].clientX, clientY: changed[i].clientY});
+            return true;
+          });
+        }
+      }, {passive: false});
     }
 
     endLayoutDrag () {
@@ -1674,14 +2109,43 @@
         label.style.fontSize = Math.round(px / 3.2) + 'px';
       };
       relayout();
+      var outputs = {};
+      var outputKey = '';
+      var outputSince = 0;
+      var outputRelease = 0;
+      function clearOutput () {
+        clearTimeout(outputRelease);
+        outputRelease = 0;
+        if (outputKey) delete outputs[outputKey];
+        outputKey = '';
+      }
       this.attachControlPointer(el, cfg, relayout, function () {
+        clearOutput();
+        outputKey = cfg.key;
+        outputSince = Date.now();
+        outputs[outputKey] = true;
         self.press(cfg.key);
-        return {end: function (immediate) { self.release(cfg.key, immediate); }};
+        return {end: function (immediate) {
+          self.release(cfg.key, immediate);
+          var key = outputKey;
+          var remaining = MIN_OUTPUT_DISPLAY_MS - (Date.now() - outputSince);
+          if (immediate || remaining <= 0) {
+            clearOutput();
+          } else {
+            outputRelease = setTimeout(function () {
+              if (outputKey === key) clearOutput();
+            }, remaining);
+          }
+        }};
       });
       this.inner.appendChild(el);
       this.controls[slot] = {
         el: el, label: label, cfg: cfg, opcode: 'addButton', relayout: relayout,
-        release: function () { self.release(cfg.key); }
+        outputs: outputs,
+        release: function () {
+          self.release(cfg.key);
+          clearOutput();
+        }
       };
       this.refreshToolbox();
     }
@@ -1773,9 +2237,21 @@
       this.refreshToolbox();
     }
 
-    // The reporter is a name label only; it deliberately reports nothing.
-    controlLabel () {
-      return '';
+    // Report the key currently active through this control.
+    controlLabel (args) {
+      var rec = this.controls[String((args && args.CONTROL) || '')];
+      if (!rec) return '';
+      var keys = [];
+      if (rec.opcode === 'addJoystick') {
+        ['up', 'down', 'left', 'right'].forEach(function (d) {
+          if (!rec.directions || !rec.directions[d]) return;
+          var key = rec.cfg.joystickKeys[d];
+          if (key && keys.indexOf(key) === -1) keys.push(key);
+        });
+      } else if (rec.outputs) {
+        keys = Object.keys(rec.outputs);
+      }
+      return keys.map(keyLabel).join(', ');
     }
 
     // Addressing blocks use dynamic CONTROL dropdowns; button-only and
@@ -1826,7 +2302,6 @@
       this.controls = {};
       this.flyoutValues = {};
       this.syncFlyoutDefaults();
-      this.stopSync();
       if (this.layer && this.layer.parentNode) this.layer.parentNode.removeChild(this.layer);
       this.layer = null;
       this.inner = null;
