@@ -162,6 +162,10 @@ jobs:
       - run: NODE_ENV=production ROUTING_STYLE=hash npm run build
         env:
           NODE_OPTIONS: --max-old-space-size=4096
+      - name: Make editor the site homepage
+        run: |
+          cp build/index.html build/player.html
+          cp build/editor.html build/index.html
       - uses: actions/configure-pages@v4
       - uses: actions/upload-pages-artifact@v3
         with:
