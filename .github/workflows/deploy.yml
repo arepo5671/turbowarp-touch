@@ -32,7 +32,6 @@ jobs:
           owner, repo = os.environ.get('SITE_REPO', 'arepo5671/turbowarp-touch').split('/')
           base = f'https://{owner}.github.io/{repo}'
           ext_url = f'{base}/extensions/virtual-controls.js'
-          icon_url = f'{base}/extensions/virtual-controls.svg'
 
           # ---------- Part 1: touch-pinch-zoom addon in a dedicated Touchscreen group ----------
           folder = root / 'src/addons/addons/touch-pinch-zoom'
@@ -112,20 +111,19 @@ jobs:
                   name: 'Virtual Controls',
                   extensionId: 'virtualcontrols',
                   extensionURL: '__EXT_URL__',
-                  iconURL: '__ICON_URL__',
                   description: 'Add on-screen buttons and joysticks that press keys on touch screens.',
                   tags: ['touch'],
                   incompatibleWithScratch: true,
                   featured: true
               },
-          '''.replace('__EXT_URL__', ext_url).replace('__ICON_URL__', icon_url)
+          '''.replace('__EXT_URL__', ext_url)
           if "extensionId: 'virtualcontrols'" not in t:
               marker = 'export default [\n'
               assert marker in t
               t = t.replace(marker, marker + lib_entry, 1)
           else:
               t = re.sub(r"extensionURL: '[^']*virtual-controls\.js'", f"extensionURL: '{ext_url}'", t)
-              t = re.sub(r"iconURL: 'https?://[^']*virtual-controls\.svg'", f"iconURL: '{icon_url}'", t)
+              t = re.sub(r"\s*iconURL: 'https?://[^']*virtual-controls\.svg',\n", '\n', t)
           p.write_text(t)
 
           # Unsandboxed extension: our own origin must be trusted, otherwise it runs in an iframe.
@@ -144,19 +142,12 @@ jobs:
                       '    // Trust our own bundled extensions (unsandboxed).\n' + trust_line, 1)
               p.write_text(t)
 
-          # Icon for the library item. static/ is copied verbatim into build/ by webpack.
+          # No custom icon: the library item falls back to the default extension icon.
           icon = root / 'static/extensions/virtual-controls.svg'
-          icon.parent.mkdir(parents=True, exist_ok=True)
-          icon.write_text('''<svg xmlns="http://www.w3.org/2000/svg" width="120" height="120" viewBox="0 0 120 120">
-            <rect width="120" height="120" rx="16" fill="#4C97FF"/>
-            <circle cx="34" cy="60" r="21" fill="none" stroke="#fff" stroke-width="5"/>
-            <circle cx="34" cy="60" r="9" fill="#fff"/>
-            <circle cx="87" cy="44" r="13" fill="#fff"/>
-            <circle cx="87" cy="80" r="13" fill="#fff"/>
-          </svg>
-          ''')
+          if icon.exists():
+              icon.unlink()
           assert (root / 'static/extensions/virtual-controls.js').exists(), 'static/extensions/virtual-controls.js missing'
-          print(f'Registered Touchscreen addon group + Virtual Controls at {base}/extensions/')
+          print(f'Registered Touchscreen addon group + Virtual Controls at {base}/extensions/ (no custom icon)')
           PY
       - run: npm install
       - run: NODE_ENV=production ROUTING_STYLE=hash npm run build
