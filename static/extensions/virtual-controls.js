@@ -1,6 +1,12 @@
 /* TurboWarp unsandboxed extension: user-defined virtual buttons and joysticks. */
 (function (Scratch) {
   'use strict';
+  // Captured while this file is being evaluated as a <script>. Used only to
+  // let a saved project load the extension again by URL.
+  var SCRIPT_URL = (typeof document !== 'undefined' && document.currentScript &&
+    document.currentScript.src) || '';
+  var EXT_ID = 'virtualcontrols';
+  var STORAGE_VERSION = 1;
 
   if (!Scratch.extensions.unsandboxed) {
     throw new Error('Virtual Controls must be run unsandboxed');
@@ -10,6 +16,12 @@
   var ArgumentType = Scratch.ArgumentType;
 
   var DEAD_ZONE = 0.35;
+  var LONG_PRESS_MS = 500;
+  var DRAG_TOLERANCE = 10; // screen pixels
+  // Holding a control sends repeated keydowns right away until it is released.
+  var REPEAT_INTERVAL_MS = 33;
+  // A tap must stay down long enough for the VM to sample at least one frame.
+  var MIN_HOLD_MS = 60;
 
   var KEY_ALIASES = {
     'space': ' ',
@@ -36,6 +48,64 @@
     'Backspace': {code: 'Backspace', keyCode: 8},
     'Tab': {code: 'Tab', keyCode: 9}
   };
+
+  // The palette is split into a button section and a joystick section, each
+  // led by its own create button, like Scratch's variable / list category.
+  // They share one implementation per operation (via `func`), but have their
+  // own opcodes, menus and slightly different colours so names never cross.
+  var SECTIONS = [
+    {
+      kind: 'addButton',
+      createText: 'Create a Button',
+      callbackKey: 'VIRTUAL_CONTROLS_CREATE_BUTTON',
+      menu: 'buttons',
+      colours: null, // inherit the category colours
+      blocks: {
+        label: 'buttonLabel', position: 'setButtonPosition', size: 'setButtonSize',
+        key: 'setButtonKey', show: 'showButton', hide: 'hideButton'
+      }
+    },
+    {
+      kind: 'addJoystick',
+      createText: 'Create a Joystick',
+      callbackKey: 'VIRTUAL_CONTROLS_CREATE_JOYSTICK',
+      menu: 'joysticks',
+      // Same blue family, a little deeper, like variables vs lists.
+      colours: {color1: '#4C82E0', color2: '#3362B8', color3: '#2E559E'},
+      blocks: {
+        label: 'joystickLabel', position: 'setJoystickPosition', size: 'setJoystickSize',
+        key: 'setJoystickKey', show: 'showJoystick', hide: 'hideJoystick'
+      }
+    }
+  ];
+  var CREATE_TEXTS = {};
+  SECTIONS.forEach(function (s) { CREATE_TEXTS[s.createText] = true; });
+  var LABEL_TYPES = SECTIONS.map(function (s) { return 'virtualcontrols_' + s.blocks.label; });
+  var POSITION_TYPES = SECTIONS.map(function (s) { return 'virtualcontrols_' + s.blocks.position; });
+
+  function pointerIdOf (e) {
+    return e && e.pointerId !== undefined && e.pointerId !== null ? e.pointerId : null;
+  }
+
+  // Blockly.FlyoutButton sizes itself from its text (Field.getCachedWidth +
+  // 2 * MARGIN), so "Create a Button" and "Create a Joystick" would be
+  // different widths. Native create buttons ("Make a Variable", "Make a
+  // List") all use the same message width. Measure that message with the very
+  // same API and use it as one fixed width for both of ours.
+  function nativeCreateButtonWidth () {
+    var B = window.Blockly;
+    var F = B && B.FlyoutButton;
+    var text = B && B.Msg && (B.Msg.NEW_VARIABLE || B.Msg.NEW_LIST);
+    if (!F || !text || !B.Field || typeof B.Field.getCachedWidth !== 'function' ||
+        !document.createElementNS) return 0;
+    var probe = document.createElementNS('http://www.w3.org/2000/svg', 'text');
+    probe.setAttribute('class', 'blocklyText');
+    probe.textContent = B.utils && B.utils.replaceMessageReferences ?
+      B.utils.replaceMessageReferences(text) : text;
+    var w;
+    try { w = B.Field.getCachedWidth(probe); } catch (e) { return 0; }
+    return w + 2 * (F.MARGIN || 40);
+  }
 
   function normalizeKey (value) {
     var s = String(value == null ? '' : value).trim();
@@ -67,8 +137,82 @@
     return isFinite(n) ? n : fallback;
   }
 
+  // Coordinates shown in the code area are always whole Scratch units.
+  function fmt (v) {
+    var n = Number(v);
+    return String(isFinite(n) ? Math.round(n) : 0);
+  }
+
   function style (el, props) {
     Object.keys(props).forEach(function (k) { el.style[k] = props[k]; });
+  }
+
+  function near (a, b) {
+    return Math.abs(Number(a) - Number(b)) < 0.01;
+  }
+
+  function workspace () {
+    var B = window.Blockly;
+    if (!B) return null;
+    if (typeof B.getMainWorkspace === 'function') return B.getMainWorkspace();
+    return B.mainWorkspace || null;
+  }
+
+  function inputBlock (block, name) {
+    var inp = block.getInput && block.getInput(name);
+    if (!inp || !inp.connection || !inp.connection.targetBlock) return null;
+    return inp.connection.targetBlock();
+  }
+
+  function inputNumber (block, name) {
+    var sh = inputBlock(block, name);
+    if (sh && sh.getFieldValue) {
+      var v = sh.getFieldValue('NUM');
+      if (v !== null && v !== undefined) return v;
+    }
+    return block.getFieldValue ? block.getFieldValue(name) : null;
+  }
+
+  function inputText (block, name) {
+    var sh = inputBlock(block, name);
+    if (sh && sh.getFieldValue) {
+      var v = sh.getFieldValue('TEXT');
+      if (v !== null && v !== undefined) return String(v);
+    }
+    if (block.getFieldValue) {
+      var f = block.getFieldValue(name);
+      if (f !== null && f !== undefined) return String(f);
+    }
+    return '';
+  }
+
+  function controlName (value, fallback) {
+    var name = String(value == null ? '' : value).trim();
+    return name || fallback;
+  }
+
+  // A button and a joystick may share the same visible name. A control's
+  // identity is its kind plus that name, packed into one XML-safe string so
+  // it can be a dropdown value: "b:Jump" and "j:Jump" are distinct controls.
+  function slotKey (kind, name) {
+    return (kind === 'addButton' ? 'b:' : 'j:') + encodeURIComponent(String(name));
+  }
+  function slotKind (slot) {
+    return String(slot).slice(0, 2) === 'b:' ? 'addButton' : 'addJoystick';
+  }
+  function slotName (slot) {
+    var str = String(slot == null ? '' : slot);
+    try { return decodeURIComponent(str.slice(2)); } catch (e) { return str; }
+  }
+
+  function setInputNumber (block, name, value) {
+    var v = fmt(value);
+    var sh = inputBlock(block, name);
+    if (sh && sh.getField && sh.getField('NUM') && sh.setFieldValue) {
+      sh.setFieldValue(v, 'NUM');
+    } else if (block.getField && block.getField(name) && block.setFieldValue) {
+      block.setFieldValue(v, name);
+    }
   }
 
   function findStageCanvas () {
@@ -101,7 +245,7 @@
 
   class VirtualControls {
     constructor () {
-      this.controls = [];
+      this.controls = {}; // name -> control record
       this.layer = null;
       this.inner = null;
       this.host = null;
@@ -109,19 +253,238 @@
       this.baseH = 0;
       this.scaleX = 1;
       this.scaleY = 1;
-      this.held = {};
-      this.joystickKeys = {
-        up: 'ArrowUp', down: 'ArrowDown', left: 'ArrowLeft', right: 'ArrowRight'
-      };
+      this.held = {}; // key -> {users, repeat, release, since}
       this._syncing = false;
       this._raf = 0;
       this._ro = null;
       this._canvas = null;
       this._last = '';
       this._stageKey = '';
+      this._drag = null;
+      this.flyoutValues = {}; // control name -> {x, y}
+      this.flyoutHooked = null;
+      this.activePointers = {}; // observed pointers, never used to end a session
+      this.sessions = {}; // pointerId -> {end, move, el, wantsMove, lastX, lastY}
+      this._restoring = false;
+      this._savedSig = '';
+      this._restoredSig = '';
+      var self = this;
+
+      this.installProjectHooks();
+      var runtime = Scratch.vm && Scratch.vm.runtime;
+      if (runtime && typeof runtime.on === 'function') {
+        runtime.on('PROJECT_LOADED', function () { self.restoreFromStorage(); });
+      }
+
+      // The flyout may not exist yet, and TurboWarp can rebuild it later.
+      // Keep the extension's toolbox hook installed without blocking anything.
+      var hookLoop = function () {
+        try {
+          self.ensureFlyoutHook();
+          self.removeStaleMonitors();
+          self.installLabelAppearance();
+        } catch (e) { /* keep the loop alive */ }
+        self._hookRaf = requestAnimationFrame(hookLoop);
+      };
+      this._hookRaf = requestAnimationFrame(hookLoop);
+      this.installPointerTracker();
+      window.addEventListener('blur', function () { self.endAllSessions(); });
+      document.addEventListener('visibilitychange', function () {
+        if (document.hidden) self.endAllSessions();
+      });
+      // A project may finish loading after an extension loaded from its own
+      // extensionURLs, so try once now and again on PROJECT_LOADED.
+      this.restoreFromStorage();
+    }
+
+    /* ---------- project persistence ---------- */
+
+    // TurboWarp's scratch-vm serializes runtime.extensionStorage into the
+    // project's top-level "extensionStorage" field, keyed by extension ID.
+    // See src/serialization/sb3.js (serializeExtensionStorage) and
+    // src/engine/runtime.js. Only JSON-serializable values are stored.
+    projectData () {
+      var self = this;
+      var controls = Object.keys(this.controls).map(function (slot) {
+        var c = self.controls[slot].cfg;
+        var out = {
+          kind: c.opcode === 'addButton' ? 'button' : 'joystick',
+          name: c.name, x: c.x, y: c.y, size: c.size,
+          visible: c.visible !== false
+        };
+        if (c.opcode === 'addButton') {
+          out.key = c.key;
+          if (self.controls[slot].label) out.label = self.controls[slot].label.textContent;
+        } else {
+          out.joystickKeys = Object.assign({}, c.joystickKeys);
+        }
+        return out;
+      });
+      return {
+        v: STORAGE_VERSION,
+        controls: controls,
+        flyoutValues: Object.assign({}, this.flyoutValues)
+      };
+    }
+
+    saveState () {
+      if (this._restoring) return;
+      var data = this.projectData();
+      var sig;
+      try { sig = JSON.stringify(data); } catch (e) { return; }
+      if (sig === this._savedSig) return;
+      this._savedSig = sig;
+      var runtime = Scratch.vm && Scratch.vm.runtime;
+      if (!runtime) return;
+      if (!runtime.extensionStorage || typeof runtime.extensionStorage !== 'object') {
+        runtime.extensionStorage = {};
+      }
+      runtime.extensionStorage[EXT_ID] = data;
+    }
+
+    // The VM only saves extensionStorage entries whose ID appears in the
+    // project's extension list, and only reloads an extension when that list
+    // names it. Both are derived from blocks in the project, so a project
+    // built only by clicking the two create buttons would otherwise lose all
+    // of its controls. Rewrite the serialized JSON to keep our entry and to
+    // record the extension URL; this is the same hook point used by
+    // vm.saveProjectSb3(), vm.toJSON() and the packager.
+    extensionURL () {
+      var vm = Scratch.vm;
+      try {
+        var m = vm && vm.extensionManager && vm.extensionManager.getExtensionURLs;
+        var urls = typeof m === 'function' ? m.call(vm.extensionManager) : null;
+        if (urls && typeof urls[EXT_ID] === 'string') return urls[EXT_ID];
+      } catch (e) { /* ignore */ }
+      return SCRIPT_URL;
+    }
+
+    installProjectHooks () {
+      var vm = Scratch.vm;
+      var self = this;
+      if (!vm || typeof vm.toJSON !== 'function' || vm.toJSON._vcWrapped) return;
+      var orig = vm.toJSON;
+      var wrapped = function () {
+        var str = orig.apply(this, arguments);
+        // A single-sprite export has a targetId argument and must stay clean.
+        if (arguments.length && arguments[0]) return str;
+        try {
+          var obj = JSON.parse(str);
+          var data = self.projectData();
+          var storage = obj.extensionStorage && typeof obj.extensionStorage === 'object' ?
+            obj.extensionStorage : (obj.extensionStorage = {});
+          if (data.controls.length) {
+            storage[EXT_ID] = data;
+            var url = self.extensionURL();
+            // A blob:/data: URL is not reusable in another session and would
+            // make the project fail to load; skip the extension list then.
+            if (/^https?:\/\//i.test(url)) {
+              if (!Array.isArray(obj.extensions)) obj.extensions = [];
+              if (obj.extensions.indexOf(EXT_ID) === -1) obj.extensions.push(EXT_ID);
+              var urls = obj.extensionURLs && typeof obj.extensionURLs === 'object' ?
+                obj.extensionURLs : (obj.extensionURLs = {});
+              urls[EXT_ID] = url;
+            }
+          } else {
+            delete storage[EXT_ID];
+            if (Object.keys(storage).length === 0) delete obj.extensionStorage;
+          }
+          return JSON.stringify(obj);
+        } catch (e) { return str; }
+      };
+      wrapped._vcWrapped = true;
+      vm.toJSON = wrapped;
+    }
+
+    restoreFromStorage () {
+      var runtime = Scratch.vm && Scratch.vm.runtime;
+      var storage = runtime && runtime.extensionStorage;
+      var data = storage && storage[EXT_ID];
+      if (!data || !Array.isArray(data.controls)) return;
+      var sig;
+      try { sig = JSON.stringify(data); } catch (e) { return; }
+      if (sig === this._restoredSig && Object.keys(this.controls).length) return;
+      this._restoredSig = sig;
+      this._restoring = true;
+      try {
+        this.clearControls();
+        for (var i = 0; i < data.controls.length; i++) {
+          var c = data.controls[i];
+          var name = controlName(c.name, '');
+          if (!name) continue;
+          if (c.kind === 'button') {
+            this.addButton({NAME: name, LABEL: c.label == null ? name : c.label,
+              KEY: c.key == null ? 'space' : c.key, X: c.x, Y: c.y, SIZE: c.size});
+          } else if (c.kind === 'joystick') {
+            this.addJoystick({NAME: name, X: c.x, Y: c.y, SIZE: c.size});
+            var rec = this.controls[slotKey('addJoystick', name)];
+            if (rec && c.joystickKeys) {
+              Object.assign(rec.cfg.joystickKeys, c.joystickKeys);
+            }
+          } else continue;
+          var slot = slotKey(c.kind === 'button' ? 'addButton' : 'addJoystick', name);
+          this.setControlVisible(this.controlId(slot), c.visible !== false);
+        }
+        var fv = data.flyoutValues;
+        this.flyoutValues = (fv && typeof fv === 'object') ? Object.assign({}, fv) : {};
+        this.syncFlyoutDefaults();
+      } catch (e) { /* keep the editor usable */ }
+      this._restoring = false;
+      this.refreshToolbox();
+      this.saveState();
+      // The restored state is now the storage's signature too, so a later
+      // PROJECT_LOADED for the same project does not rebuild every control.
+      try { this._restoredSig = JSON.stringify(this.projectData()); } catch (e) { /* ignore */ }
     }
 
     getInfo () {
+      var blocks = [];
+      SECTIONS.forEach(function (section) {
+        var op = section.blocks;
+        var colours = section.colours;
+        function push (opcode, func, text, args, isReporter) {
+          var item = {
+            opcode: opcode,
+            func: func,
+            blockType: isReporter ? BlockType.REPORTER : BlockType.COMMAND,
+            text: text,
+            hideFromPalette: true,
+            arguments: Object.assign({
+              CONTROL: {type: ArgumentType.STRING, menu: section.menu}
+            }, args || {})
+          };
+          if (colours) {
+            item.color1 = colours.color1;
+            item.color2 = colours.color2;
+            item.color3 = colours.color3;
+          }
+          blocks.push(item);
+        }
+        // A round reporter that reports nothing. It only carries the name and
+        // the flyout checkbox, like a variable block.
+        push(op.label, 'controlLabel', '[CONTROL]', null, true);
+        push(op.position, 'setPosition', 'set [CONTROL] x: [X] y: [Y]', {
+          X: {type: ArgumentType.NUMBER, defaultValue: 0},
+          Y: {type: ArgumentType.NUMBER, defaultValue: 0}
+        });
+        push(op.size, 'setSize', 'set [CONTROL] size [SIZE]', {
+          SIZE: {type: ArgumentType.NUMBER, defaultValue: 100}
+        });
+        if (section.kind === 'addButton') {
+          push(op.key, 'setButtonKey', 'set [CONTROL] key [KEY]', {
+            KEY: {type: ArgumentType.STRING, defaultValue: 'space'}
+          });
+        } else {
+          // DIRECTION is a plain dropdown field so it stays editable instead
+          // of rendering as an opaque reporter input.
+          push(op.key, 'setJoystickKey', 'set [CONTROL] [DIRECTION] key [KEY]', {
+            DIRECTION: {type: ArgumentType.STRING, menu: 'direction', defaultValue: 'up'},
+            KEY: {type: ArgumentType.STRING, defaultValue: 'up'}
+          });
+        }
+        push(op.show, 'showControls', 'show [CONTROL]');
+        push(op.hide, 'hideControls', 'hide [CONTROL]');
+      });
       return {
         id: 'virtualcontrols',
         name: 'Virtual Controls',
@@ -130,63 +493,42 @@
         color3: '#2E62B0',
         menuIconURI: null,
         blockIconURI: null,
-        blocks: [
-          {
-            opcode: 'addButton',
-            blockType: BlockType.COMMAND,
-            text: 'add button [LABEL] key [KEY] at x: [X] y: [Y] size [SIZE]',
-            arguments: {
-              LABEL: {type: ArgumentType.STRING, defaultValue: 'A'},
-              KEY: {type: ArgumentType.STRING, defaultValue: 'space'},
-              X: {type: ArgumentType.NUMBER, defaultValue: 170},
-              Y: {type: ArgumentType.NUMBER, defaultValue: -90},
-              SIZE: {type: ArgumentType.NUMBER, defaultValue: 56}
-            }
-          },
-          {
-            opcode: 'addJoystick',
-            blockType: BlockType.COMMAND,
-            text: 'add joystick at x: [X] y: [Y] size [SIZE]',
-            arguments: {
-              X: {type: ArgumentType.NUMBER, defaultValue: -170},
-              Y: {type: ArgumentType.NUMBER, defaultValue: -90},
-              SIZE: {type: ArgumentType.NUMBER, defaultValue: 110}
-            }
-          },
-          {
-            opcode: 'setJoystickKey',
-            blockType: BlockType.COMMAND,
-            text: 'set joystick [DIRECTION] key [KEY]',
-            arguments: {
-              DIRECTION: {type: ArgumentType.STRING, menu: 'direction', defaultValue: 'up'},
-              KEY: {type: ArgumentType.STRING, defaultValue: 'up'}
-            }
-          },
-          '---',
-          {
-            opcode: 'clearControls',
-            blockType: BlockType.COMMAND,
-            text: 'clear virtual controls'
-          },
-          {
-            opcode: 'showControls',
-            blockType: BlockType.COMMAND,
-            text: 'show virtual controls'
-          },
-          {
-            opcode: 'hideControls',
-            blockType: BlockType.COMMAND,
-            text: 'hide virtual controls'
-          }
-        ],
+        // The palette is generated dynamically, exactly like the variable
+        // category, so every block is hidden from the static toolbox XML.
+        blocks: blocks,
         menus: {
-          direction: {
-            acceptReporters: true,
-            items: ['up', 'down', 'left', 'right']
-          }
+          // Dynamic menus, like the variable dropdown in Scratch. Separate
+          // menus keep button-only and joystick-only blocks from crossing.
+          control: {acceptReporters: false, items: 'controlMenu'},
+          buttons: {acceptReporters: false, items: 'buttonMenu'},
+          joysticks: {acceptReporters: false, items: 'joystickMenu'},
+          direction: {acceptReporters: false, items: ['up', 'down', 'left', 'right']}
         }
       };
     }
+
+    // Slot keys, sorted by visible name as Blockly.DataCategory does with
+    // compareByName. 'kind' is null for all controls, or a kind to filter.
+    namesOf (kind) {
+      var self = this;
+      var slots = Object.keys(this.controls).filter(function (s) {
+        return !kind || self.controls[s].opcode === kind;
+      });
+      slots.sort(function (a, b) {
+        return slotName(a).localeCompare(slotName(b), undefined,
+          {sensitivity: 'base', numeric: true}) || String(a).localeCompare(String(b));
+      });
+      return slots;
+    }
+
+    menuItems (slots) {
+      if (!slots.length) return [{text: '(create a control first)', value: ''}];
+      return slots.map(function (s) { return {text: slotName(s), value: s}; });
+    }
+
+    controlMenu () { return this.menuItems(this.namesOf(null)); }
+    buttonMenu () { return this.menuItems(this.namesOf('addButton')); }
+    joystickMenu () { return this.menuItems(this.namesOf('addJoystick')); }
 
     /* ---------- coordinate conversion ---------- */
 
@@ -204,6 +546,474 @@
       return size * ((this.baseW || ss.w) / ss.w);
     }
 
+    /* ---------- code area flyout defaults ---------- */
+
+    // Layout dragging is available only when the code area is really on
+    // screen. In fullscreen / player mode the editor DOM often stays in the
+    // document with a nonzero rect, so hit-testing is required.
+    isEditorLayout () {
+      if (document.fullscreenElement || document.webkitFullscreenElement) return false;
+      var ws = workspace();
+      if (!ws) return false;
+      var div = (ws.getInjectionDiv && ws.getInjectionDiv()) ||
+        (ws.getParentSvg && ws.getParentSvg() && ws.getParentSvg().parentNode);
+      if (!div || !div.getBoundingClientRect) return false;
+      var r = div.getBoundingClientRect();
+      if (!(r.width > 0) || !(r.height > 0)) return false;
+      if (r.right <= 0 || r.bottom <= 0 || r.left >= window.innerWidth ||
+          r.top >= window.innerHeight) return false;
+
+      // A fullscreen stage covers the whole viewport, including the code area.
+      var canvas = findStageCanvas();
+      if (canvas && canvas.getBoundingClientRect) {
+        var cr = canvas.getBoundingClientRect();
+        if (cr.width >= window.innerWidth * 0.9 && cr.height >= window.innerHeight * 0.9) return false;
+      }
+      if (!document.elementFromPoint) return true;
+      var x = r.left + Math.min(r.width / 2, 40);
+      var y = r.top + Math.min(r.height / 2, 40);
+      var hit = document.elementFromPoint(x, y);
+      return !!(hit && (hit === div || (div.contains && div.contains(hit))));
+    }
+
+    // The left code area is the flyout of the main workspace. Its blocks are
+    // templates; blocks already dragged into the middle are never touched.
+    flyoutWorkspace () {
+      var ws = workspace();
+      var flyout = ws && ws.getFlyout && ws.getFlyout();
+      if (!flyout) return null;
+      var fws = flyout.getWorkspace ? flyout.getWorkspace() : null;
+      fws = fws || flyout.workspace_ || flyout.targetWorkspace_ || null;
+      return (fws && typeof fws.getAllBlocks === 'function') ? fws : null;
+    }
+
+    // Scratch's variable category is a dynamic flyout: see
+    // Blockly.DataCategory in scratch-blocks/core/data_category.js. It sorts
+    // names, adds a create button, then adds one reporter per variable and
+    // the operation blocks only when at least one variable exists. We mirror
+    // that here by replacing our category's section of flyout.show()'s flat
+    // xmlList every time the toolbox is rebuilt.
+    ensureFlyoutHook () {
+      var ws = workspace();
+      var flyout = ws && ws.getFlyout && ws.getFlyout();
+      if (!flyout) return;
+      var fws = this.flyoutWorkspace();
+      var self = this;
+      // Install the show wrapper FIRST and unconditionally. It is what
+      // injects the two create buttons; nothing else in this method is
+      // allowed to prevent it from being installed.
+      if (!flyout._vcShowWrapped && typeof flyout.show === 'function') {
+        var origShow = flyout.show;
+        flyout.show = function (xmlList) {
+          self._lastXmlList = xmlList ? xmlList.slice() : null;
+          return origShow.call(this, self.addCreateButtons(xmlList, this));
+        };
+        flyout._vcShowWrapped = true;
+      }
+      if (!this.flyoutHooked || this.flyoutHooked.flyout !== flyout ||
+          this.flyoutHooked.ws !== fws) {
+        this.registerCallbacks(flyout);
+        if (fws && typeof fws.addChangeListener === 'function') {
+          fws.addChangeListener(function () { self.syncFlyoutDefaults(); });
+        }
+        this.flyoutHooked = {flyout: flyout, ws: fws};
+      }
+      // These are optional enhancements. A version difference that makes
+      // either throw must never break the create buttons or the rAF loop.
+      try { this.installCheckboxHooks(flyout); } catch (e) { /* ignore */ }
+      try { this.installButtonWidthHook(); } catch (e) { /* ignore */ }
+      try { this.installContextMenu(); } catch (e) { /* ignore */ }
+    }
+
+    registerCallbacks (flyout) {
+      var ws = workspace();
+      var targets = [flyout && flyout.targetWorkspace_, ws];
+      var self = this;
+      for (var t = 0; t < targets.length; t++) {
+        var target = targets[t];
+        if (!target || typeof target.registerButtonCallback !== 'function') continue;
+        target.registerButtonCallback('VIRTUAL_CONTROLS_CREATE_BUTTON', function () {
+          self.createButton();
+        });
+        target.registerButtonCallback('VIRTUAL_CONTROLS_CREATE_JOYSTICK', function () {
+          self.createJoystick();
+        });
+      }
+    }
+
+    isOurLabel (x) {
+      if (!x || typeof x === 'string' || !x.getAttribute) return false;
+      var id = x.getAttribute('id') || '';
+      var text = x.getAttribute('text') || '';
+      return /virtualcontrols/i.test(id) || /virtual controls/i.test(text);
+    }
+
+    isCategoryLabel (x) {
+      return !!x && typeof x !== 'string' && x.getAttribute &&
+        (x.getAttribute('category-label') === 'true' || /label/i.test(x.tagName || ''));
+    }
+
+    element (tag, attrs, children) {
+      var e = document.createElement(tag);
+      Object.keys(attrs || {}).forEach(function (k) { e.setAttribute(k, attrs[k]); });
+      (children || []).forEach(function (c) { e.appendChild(c); });
+      return e;
+    }
+
+    fieldNode (name, value) {
+      var f = this.element('field', {name: name});
+      f.textContent = String(value);
+      return f;
+    }
+
+    valueNode (name, shadowType, fieldName, value) {
+      return this.element('value', {name: name}, [
+        this.element('shadow', {type: shadowType}, [this.fieldNode(fieldName, value)])
+      ]);
+    }
+
+    buttonNode (text, key) {
+      return this.element('button', {text: text, callbackKey: key});
+    }
+
+    // One reporter per control, with the id that the flyout's checkbox uses.
+    reporterNode (slot, labelOpcode) {
+      return this.element('block', {
+        type: 'virtualcontrols_' + labelOpcode,
+        id: this.controlId(slot),
+        gap: '10'
+      }, [this.fieldNode('CONTROL', slot)]);
+    }
+
+    commandNode (opcode, slot, values, fields) {
+      var children = slot === null ? [] : [this.fieldNode('CONTROL', slot)];
+      (fields || []).forEach(function (f) {
+        children.push(this.fieldNode(f[0], f[1]));
+      }, this);
+      (values || []).forEach(function (v) {
+        children.push(this.valueNode(v[0], v[1], v[2], v[3]));
+      }, this);
+      return this.element('block', {type: 'virtualcontrols_' + opcode, gap: '10'}, children);
+    }
+
+    // Like DataCategory: each section starts with its own create button, then
+    // one reporter per name, then its operation blocks. The first name in
+    // alphabetical order is the default selected in every dropdown, and only
+    // names of that section's kind ever appear in those dropdowns.
+    categoryContents () {
+      var out = [];
+      var self = this;
+      SECTIONS.forEach(function (section, index) {
+        if (index) out.push(self.element('sep', {gap: '24'}));
+        out.push(self.buttonNode(section.createText, section.callbackKey));
+        var op = section.blocks;
+        var names = self.namesOf(section.kind);
+        if (!names.length) return;
+        var i;
+        for (i = 0; i < names.length; i++) out.push(self.reporterNode(names[i], op.label));
+        out[out.length - 1].setAttribute('gap', '28');
+        var first = names[0];
+        var rec = self.controls[first];
+        var v = self.flyoutValues[first] || (rec && rec.cfg) || {x: 0, y: 0};
+        out.push(self.commandNode(op.position, first, [
+          ['X', 'math_number', 'NUM', fmt(v.x)],
+          ['Y', 'math_number', 'NUM', fmt(v.y)]
+        ]));
+        out.push(self.commandNode(op.size, first, [
+          ['SIZE', 'math_number', 'NUM', rec ? rec.cfg.size : 100]
+        ]));
+        if (section.kind === 'addButton') {
+          out.push(self.commandNode(op.key, first, [['KEY', 'text', 'TEXT', 'space']]));
+        } else {
+          out.push(self.commandNode(op.key, first, [['KEY', 'text', 'TEXT', 'up']],
+            [['DIRECTION', 'up']]));
+        }
+        out.push(self.commandNode(op.show, first));
+        out.push(self.commandNode(op.hide, first));
+      });
+      return out;
+    }
+
+    addCreateButtons (xmlList, flyout) {
+      if (!xmlList || !xmlList.length) return xmlList;
+      if (typeof flyout !== 'undefined') this.registerCallbacks(flyout);
+      var list = [];
+      var i;
+      for (i = 0; i < xmlList.length; i++) {
+        var x = xmlList[i];
+        if (typeof x === 'string') { list.push(x); continue; }
+        var key = x && x.getAttribute && x.getAttribute('callbackKey');
+        if (key && /^VIRTUAL_CONTROLS_/.test(key)) continue;
+        list.push(x);
+      }
+      var labelIndex = -1;
+      for (i = 0; i < list.length; i++) {
+        if (this.isOurLabel(list[i])) { labelIndex = i; break; }
+      }
+      // Fallback: put the generated content before our first block.
+      if (labelIndex < 0) {
+        for (i = 0; i < list.length; i++) {
+          var type = list[i] && list[i].getAttribute && list[i].getAttribute('type');
+          if (type && /^virtualcontrols_/.test(type)) { labelIndex = i - 1; break; }
+        }
+      }
+      // Every palette block has hideFromPalette: true, so with a dynamic
+      // category string there may be neither a label node nor an extension
+      // block to anchor to. Recognize the category string itself.
+      if (labelIndex < 0) {
+        for (i = 0; i < list.length; i++) {
+          if (typeof list[i] === 'string' && /virtualcontrols/i.test(list[i].replace(/[^a-z0-9]/gi, ''))) {
+            labelIndex = i; break;
+          }
+        }
+      }
+      if (labelIndex < 0) return list;
+      var end = list.length;
+      for (i = labelIndex + 1; i < list.length; i++) {
+        if (this.isCategoryLabel(list[i])) { end = i; break; }
+      }
+      this._vcInjected = true;
+      return list.slice(0, labelIndex + 1).concat(this.categoryContents(), list.slice(end));
+    }
+
+    // Replay the last flyout xmlList instead of updating the toolbox: it
+    // refreshes our category without resetting the selected category.
+    refreshToolbox () {
+      var ws = workspace();
+      var flyout = ws && ws.getFlyout && ws.getFlyout();
+      if (flyout && this._lastXmlList && typeof flyout.show === 'function') {
+        try { flyout.show(this._lastXmlList.slice()); } catch (e) { /* ignore */ }
+      }
+    }
+
+    controlId (slot) { return 'vc_' + encodeURIComponent(String(slot)); }
+    isControlId (id) { return /^vc_/.test(String(id || '')); }
+    controlById (id) {
+      var slot;
+      try { slot = decodeURIComponent(String(id).slice(3)); } catch (e) { return null; }
+      return this.controls[slot] || null;
+    }
+
+    // A reporter with no inputs gets checkboxInFlyout = true from TurboWarp's
+    // runtime (see _buildBlockJSON). Wire that checkbox to the visibility of
+    // the matching control, like a variable monitor checkbox.
+    installCheckboxHooks (flyout) {
+      var B = window.Blockly;
+      var VF = B && B.VerticalFlyout;
+      var self = this;
+      // scratch-gui assigns this static function when it builds the VM's
+      // ScratchBlocks object; re-wrap it if that ever happens again.
+      if (VF && typeof VF.getCheckboxState === 'function' &&
+          !VF.getCheckboxState._vcWrapped) {
+        var origGet = VF.getCheckboxState;
+        var wrapped = function (blockId) {
+          if (self.isControlId(blockId)) {
+            var rec = self.controlById(blockId);
+            return rec ? rec.cfg.visible !== false : false;
+          }
+          return origGet ? origGet(blockId) : false;
+        };
+        wrapped._vcWrapped = true;
+        VF.getCheckboxState = wrapped;
+      }
+      if (flyout && !flyout._vcCheckboxSetHooked && typeof flyout.setCheckboxState === 'function') {
+        var origSet = flyout.setCheckboxState;
+        flyout.setCheckboxState = function (blockId, value) {
+          if (self.isControlId(blockId)) {
+            // Do NOT call the original: it fires a Blockly 'checkbox' Change
+            // event, which scratch-vm turns into a monitor on the stage
+            // (see blocks.js changeBlock -> requestAddMonitor). Update the
+            // visual state directly instead.
+            var cb = this.checkboxes_ && this.checkboxes_[blockId];
+            value = !!value;
+            if (cb && cb.clicked !== value) {
+              cb.clicked = value;
+              if (value && B && B.utils) B.utils.addClass(cb.svgRoot, 'checked');
+              else if (B && B.utils) B.utils.removeClass(cb.svgRoot, 'checked');
+            }
+            self.setControlVisible(blockId, value);
+            return;
+          }
+          return origSet.call(this, blockId, value);
+        };
+        flyout._vcCheckboxSetHooked = true;
+      }
+      this.removeStaleMonitors();
+    }
+
+    // Remove any monitor that a previous version created for one of our
+    // reporter blocks, so nothing is shown in the corner of the stage.
+    removeStaleMonitors () {
+      var runtime = Scratch.vm && Scratch.vm.runtime;
+      var state = runtime && runtime._monitorState;
+      if (!state || typeof state.forEach !== 'function' ||
+          typeof runtime.requestRemoveMonitor !== 'function') return;
+      var self = this;
+      var ids = [];
+      state.forEach(function (v, k) { if (self.isControlId(k)) ids.push(k); });
+      for (var i = 0; i < ids.length; i++) runtime.requestRemoveMonitor(ids[i]);
+    }
+
+    setControlVisible (blockId, visible) {
+      var rec = this.controlById(blockId);
+      if (!rec) return;
+      rec.cfg.visible = !!visible;
+      rec.el.style.display = rec.cfg.visible ? '' : 'none';
+      if (!rec.cfg.visible && rec.release) rec.release();
+    }
+
+    // Pin our two create buttons to the native create-button width so the
+    // sections line up with the variable / list buttons.
+    installButtonWidthHook () {
+      var B = window.Blockly;
+      var F = B && B.FlyoutButton;
+      if (!F || !F.prototype || typeof F.prototype.addTextSvg !== 'function' ||
+          F.prototype.addTextSvg._vcWidthWrapped) return;
+      var orig = F.prototype.addTextSvg;
+      var wrapped = function (isLabel) {
+        orig.call(this, isLabel);
+        if (isLabel || !CREATE_TEXTS[this.text_]) return;
+        var width = nativeCreateButtonWidth();
+        if (!width || !this.svgGroup_) return;
+        this.width = width;
+        var children = this.svgGroup_.children || [];
+        for (var i = 0; i < children.length; i++) {
+          var el = children[i];
+          var cls = String(el.getAttribute && el.getAttribute('class') || '');
+          if (String(el.tagName || '').toLowerCase() === 'text') {
+            el.setAttribute('x', width / 2);
+          } else if (/blocklyFlyoutButton(Shadow|Background)/.test(cls)) {
+            el.setAttribute('width', width);
+          }
+        }
+      };
+      wrapped._vcWidthWrapped = true;
+      F.prototype.addTextSvg = wrapped;
+    }
+
+    // A reporter whose only field is a dropdown still draws the dropdown's
+    // rounded box and arrow. Hide both so the ellipse shows just the name,
+    // the way a variable reporter does. This runs after FieldDropdown.init()
+    // has created the SVG elements.
+    installLabelAppearance () {
+      var targets = [];
+      var fws = this.flyoutWorkspace();
+      var ws = workspace();
+      if (fws && typeof fws.getAllBlocks === 'function') targets.push(fws);
+      if (ws && ws !== fws && typeof ws.getAllBlocks === 'function') targets.push(ws);
+      for (var t = 0; t < targets.length; t++) {
+        var blocks = targets[t].getAllBlocks();
+        for (var i = 0; i < blocks.length; i++) {
+          var b = blocks[i];
+          if (!b || LABEL_TYPES.indexOf(String(b.type || '')) === -1) continue;
+          var f = b.getField && b.getField('CONTROL');
+          if (!f || f._vcLabelStyled || !f.box_ || !f.arrow_) continue;
+          // Never touch a field owned by another block (e.g. the DIRECTION
+          // dropdown of setJoystickKey), even if getField is overridden.
+          if (!f.sourceBlock_ || LABEL_TYPES.indexOf(String(f.sourceBlock_.type || '')) === -1 ||
+              b.getField('CONTROL') !== f) continue;
+          if (f.box_.parentNode && f.fieldGroup_ &&
+              f.box_.parentNode !== f.fieldGroup_) continue;
+          f.box_.style.display = 'none';
+          f.arrow_.style.display = 'none';
+          // Do not reserve the arrow's width, and do not open a dropdown on
+          // click: like a variable reporter, only the context menu remains.
+          f.positionArrow = function () { return 0; };
+          f.showEditor_ = function () {};
+          f._vcLabelStyled = true;
+          // FieldDropdown.init() already ran Field.render_() with the real
+          // arrow width, so the text sits left of center to make room for the
+          // arrow. Now that the arrow is hidden, recompute centering with
+          // arrowWidth_ = 0, otherwise a blank gap stays on the right.
+          // f.render_() only repositions the text and the (hidden) box; it
+          // does not touch DropDownDiv.
+          try { f.render_(); } catch (e) { /* keep the label usable */ }
+          // Redraw the block path at the new field width, but never while a
+          // dropdown is open: b.render() can close DropDownDiv without its
+          // onHide callback and leave other dropdowns in the selected state.
+          var dd = window.Blockly && window.Blockly.DropDownDiv;
+          if (b.render && !(dd && dd.isVisible && dd.isVisible())) {
+            try { b.render(); } catch (e) { /* ignore */ }
+          }
+
+        }
+      }
+    }
+
+    // Right-click on the reporter in the flyout offers Rename and Delete,
+    // mirroring CUSTOM_CONTEXT_MENU_GET_VARIABLE_MIXIN in scratch-blocks.
+    installContextMenu () {
+      var B = window.Blockly;
+      var self = this;
+      LABEL_TYPES.forEach(function (type) {
+        var def = B && B.Blocks && B.Blocks[type];
+        if (!def || def._vcContextMenu) return;
+        def._vcContextMenu = true;
+        var kind = /button/i.test(type) ? 'addButton' : 'addJoystick';
+        def.customContextMenu = function (options) {
+          if (this.isCollapsed && this.isCollapsed()) return;
+          var field = this.getField && this.getField('CONTROL');
+          if (!field) return;
+          var current = String(field.getValue ? field.getValue() : field.value_);
+          if (this.isInFlyout) {
+            options.push({
+              text: 'Rename Control', enabled: true,
+              callback: function () {
+                self.openNameDialog('rename', function (name) {
+                  self.renameControl(current, name);
+                }, slotName(current));
+              }
+            });
+            options.push({
+              text: 'Delete Control "' + slotName(current) + '"', enabled: true,
+              callback: function () {
+                // Scratch deletes every use of a variable with it; do the
+                // same for blocks already dragged into the workspace.
+                self.removeControl(current, true);
+                self.refreshToolbox();
+              }
+            });
+          } else {
+            // Only names of the same kind, so switching a button reporter
+            // can never pick a joystick name.
+            var names = self.namesOf(kind);
+            for (var i = 0; i < names.length; i++) {
+              if (names[i] === current) continue;
+              (function (n) {
+                options.push({
+                  text: slotName(n), enabled: true,
+                  callback: function () { if (field.setValue) field.setValue(n); }
+                });
+              })(names[i]);
+            }
+          }
+        };
+      });
+    }
+
+    // Show the dragged coordinates on the "set [CONTROL] x: y:" template in
+    // the left code area, using the name currently picked in its dropdown.
+    // Like Scratch's variable dropdown, each name keeps its own values.
+    syncFlyoutDefaults () {
+      var fws = this.flyoutWorkspace();
+      if (!fws) return;
+      var blocks = fws.getAllBlocks();
+      for (var i = 0; i < blocks.length; i++) {
+        var b = blocks[i];
+        if (!b || !b.getInput || !b.getInput('X') || !b.getInput('Y')) continue;
+        if (POSITION_TYPES.indexOf(String(b.type || '')) === -1) continue;
+        var v = this.flyoutValues[inputText(b, 'CONTROL')];
+        if (!v) continue;
+        setInputNumber(b, 'X', v.x);
+        setInputNumber(b, 'Y', v.y);
+      }
+    }
+
+    setFlyoutValue (slot, x, y) {
+      this.flyoutValues[slot] = {x: x, y: y};
+      this.syncFlyoutDefaults();
+    }
+
     /* ---------- stage layer ---------- */
 
     ensureLayer () {
@@ -211,6 +1021,10 @@
       if (!canvas || !canvas.parentElement) return null;
       var host = canvas.parentElement;
       if (this.layer && this.layer.parentNode === host && this.inner) return this.layer;
+      // Fullscreen switches replace the stage canvas, so drop the stale layer
+      // before rebuilding on the new host.
+      if (this.layer && this.layer.parentNode) this.layer.parentNode.removeChild(this.layer);
+      this.stopSync();
 
       var layer = document.createElement('div');
       layer.setAttribute('data-virtual-controls', '');
@@ -235,7 +1049,8 @@
       this.baseH = 0;
       this._last = '';
       this._stageKey = '';
-      this.controls.forEach(function (c) { inner.appendChild(c.el); });
+      var self = this;
+      Object.keys(this.controls).forEach(function (n) { inner.appendChild(self.controls[n].el); });
       this.sync();
       this.startSync();
       return layer;
@@ -244,8 +1059,15 @@
     // Mirror the visible stage rectangle. All controls live in a fixed-size
     // inner box that is scaled to whatever size the stage is displayed at.
     sync () {
+      // Cheap dirty check: the signature only changes when a control's
+      // configuration, visibility or code-area coordinate display changes.
+      this.saveState();
       var layer = this.layer;
-      if (!layer || !layer.parentNode || !this.inner) return;
+      if (!layer) return;
+      if (this._drag && !this.isEditorLayout()) this.endLayoutDrag();
+      this.ensureFlyoutHook();
+      this.syncFlyoutDefaults();
+      if (!layer.parentNode || !this.inner) return;
       var canvas = findStageCanvas();
       if (!canvas) return;
       var cr = canvas.getBoundingClientRect();
@@ -287,8 +1109,9 @@
     }
 
     relayout () {
-      this.controls.forEach(function (c) {
-        if (c.relayout) c.relayout();
+      var self = this;
+      Object.keys(this.controls).forEach(function (n) {
+        if (self.controls[n].relayout) self.controls[n].relayout();
       });
     }
 
@@ -342,15 +1165,220 @@
       });
     }
 
+    /* ---------- pointer handling ---------- */
+
+    // One source of truth per control: the pointer that is captured to its
+    // element. setPointerCapture makes the browser deliver every move and up
+    // for that pointer straight to the element, regardless of what the
+    // second finger is doing or which React handler stops propagation.
+    // There is no mirrored bookkeeping, no coordinate guessing, no watchdog
+    // and no global "no fingers left" inference: nothing outside a control
+    // can end another control's session.
+    installPointerTracker () {
+      var self = this;
+      // Exact-id forwarding only, as a fallback for shells that do not
+      // honour pointer capture. An event without a matching id is ignored.
+      function forward (e) {
+        var id = pointerIdOf(e);
+        var s = id !== null && self.sessions[id];
+        if (!s) return;
+        e._vcOwner = String(id);
+        e._vcDispatched = true;
+        if (e.type === 'pointermove' || e.type === 'touchmove') {
+          s.lastX = e.clientX || 0;
+          s.lastY = e.clientY || 0;
+          if (s.move && !e._vcHandled) {
+            e._vcHandled = true;
+            try { s.move(e); } catch (err) { /* ignore */ }
+          }
+        } else if (s.end) {
+          try { s.end(); } catch (err) { /* ignore */ }
+        }
+      }
+      ['pointermove', 'pointerup', 'pointercancel'].forEach(function (t) {
+        document.addEventListener(t, forward, true);
+      });
+    }
+
+    endSession (id) {
+      if (id === null || id === undefined) return;
+      var key = String(id);
+      delete this.activePointers[key];
+      var s = this.sessions[key];
+      if (!s) return;
+      delete this.sessions[key];
+      if (s.el) s.el._vcActivePid = undefined;
+      if (s.end) {
+        try { s.end(); } catch (e) { /* ignore */ }
+      }
+    }
+
+    // Kept for compatibility with the sync loop; it never ends a session.
+    reapSessions () {}
+
+    endAllSessions () {
+      var self = this;
+      Object.keys(this.sessions).forEach(function (id) { self.endSession(id); });
+      this.activePointers = {};
+      this.releaseAll();
+    }
+
+    // Pressing a control always activates its key immediately. In the editor
+    // view an additional long press takes over for layout, cancelling that
+    // activation. startActive(e) returns {move, end} for joysticks or {end}
+    // for buttons; end(immediate) skips the minimum hold time when cancelling.
+    attachControlPointer (el, cfg, relayout, startActive) {
+      var self = this;
+      el.addEventListener('contextmenu', function (e) {
+        if (self.isEditorLayout()) e.preventDefault();
+      });
+      el.addEventListener('pointerdown', function (down) {
+        down.preventDefault();
+        down.stopPropagation();
+        // A control is driven by exactly one finger. A second finger on the
+        // same control, on another control, on the stage or outside the
+        // stage cannot create or end any session here.
+        if (el._vcActivePid !== undefined) return;
+        var editor = self.isEditorLayout();
+        var pid = down.pointerId === undefined ? -1 : down.pointerId;
+        el._vcActivePid = pid;
+        if (pid !== -1) self.activePointers[pid] = true;
+        var sx = down.clientX || 0;
+        var sy = down.clientY || 0;
+        var state = 'active';
+        var active = startActive(down);
+        var timer = 0;
+        var key = String(pid);
+
+        function owned (ev) {
+          return pid === -1 ? ev.pointerId === undefined : ev.pointerId === pid;
+        }
+
+        function beginDrag () {
+          if (state !== 'active') return;
+          if (active && active.end) active.end(true);
+          active = null;
+          state = 'drag';
+          var ss = stageSize();
+          var r = self.layer && self.layer.getBoundingClientRect();
+          self._drag = {
+            el: el, cfg: cfg, sx: sx, sy: sy, cx: cfg.x, cy: cfg.y,
+            sw: ss.w, sh: ss.h,
+            w: r && r.width > 0 ? r.width : 1,
+            h: r && r.height > 0 ? r.height : 1
+          };
+          el.style.outline = '2px dashed #f90';
+          el.style.outlineOffset = '2px';
+          if (self.sessions[key]) self.sessions[key].wantsMove = true;
+          self.setFlyoutValue(cfg.slot, cfg.x, cfg.y);
+        }
+
+        function updateDrag (ev) {
+          var d = self._drag;
+          if (!d) return;
+          cfg.x = d.cx + (ev.clientX - d.sx) * d.sw / d.w;
+          cfg.y = d.cy - (ev.clientY - d.sy) * d.sh / d.h;
+          relayout();
+          self.setFlyoutValue(cfg.slot, cfg.x, cfg.y);
+        }
+
+        function handleMove (ev) {
+          if (state === 'active') {
+            if (timer) {
+              var dx = (ev.clientX || 0) - sx;
+              var dy = (ev.clientY || 0) - sy;
+              if (Math.sqrt(dx * dx + dy * dy) > DRAG_TOLERANCE) {
+                clearTimeout(timer);
+                timer = 0;
+              }
+            }
+            if (active && active.move) active.move(ev);
+            return;
+          }
+          if (state === 'drag') updateDrag(ev);
+        }
+
+        function onMove (ev) {
+          if (!owned(ev) || ev._vcHandled) return;
+          ev._vcHandled = true;
+          ev._vcDispatched = true;
+          var s = self.sessions[key];
+          if (s) { s.lastX = ev.clientX || 0; s.lastY = ev.clientY || 0; }
+          handleMove(ev);
+        }
+
+        // Only the control's own captured pointer may end its session.
+        function finish () {
+          if (state === 'done') return;
+          if (state === 'active') {
+            if (active && active.end) active.end();
+          } else if (state === 'drag') {
+            var d = self._drag;
+            if (d) self.setFlyoutValue(d.cfg.slot, d.cfg.x, d.cfg.y);
+            self.endLayoutDrag();
+          }
+          state = 'done';
+          active = null;
+          clearTimeout(timer);
+          delete self.sessions[key];
+          delete self.activePointers[pid];
+          el._vcActivePid = undefined;
+          el.removeEventListener('pointermove', onMove);
+          el.removeEventListener('pointerup', onEnd);
+          el.removeEventListener('pointercancel', onEnd);
+          el.removeEventListener('lostpointercapture', onLost);
+          if (pid !== -1 && el.releasePointerCapture) {
+            try { el.releasePointerCapture(pid); } catch (e) { /* ignore */ }
+          }
+        }
+
+        function onEnd (ev) {
+          if (!owned(ev)) return;
+          ev._vcDispatched = true;
+          finish();
+        }
+        function onLost () { finish(); }
+
+        if (pid !== -1) {
+          self.sessions[key] = {
+            end: finish, move: handleMove, el: el,
+            wantsMove: !!(active && active.move),
+            lastX: sx, lastY: sy
+          };
+        }
+        el.addEventListener('pointermove', onMove);
+        el.addEventListener('pointerup', onEnd);
+        el.addEventListener('pointercancel', onEnd);
+        el.addEventListener('lostpointercapture', onLost);
+        // The browser now routes this pointer's entire lifetime to el, even
+        // when TurboWarp's React root stops propagation or a second finger
+        // lands somewhere else.
+        if (pid !== -1 && el.setPointerCapture) {
+          try { el.setPointerCapture(pid); } catch (e) { /* ignore */ }
+        }
+        if (editor) timer = setTimeout(beginDrag, LONG_PRESS_MS);
+      });
+    }
+
+    endLayoutDrag () {
+      if (!this._drag) return;
+      var el = this._drag.el;
+      if (el && el.style) {
+        el.style.outline = '';
+        el.style.outlineOffset = '';
+      }
+      this._drag = null;
+    }
+
     /* ---------- keyboard events ---------- */
 
-    fireKey (type, key) {
+    fireKey (type, key, repeat) {
       if (!key) return;
       var info = keyInfo(key);
       var ev;
       try {
         ev = new window.KeyboardEvent(type, {
-          key: key, code: info.code, bubbles: true, cancelable: true
+          key: key, code: info.code, repeat: !!repeat, bubbles: true, cancelable: true
         });
       } catch (e) {
         ev = document.createEvent('Event');
@@ -359,74 +1387,321 @@
       try {
         Object.defineProperty(ev, 'keyCode', {get: function () { return info.keyCode; }});
         Object.defineProperty(ev, 'which', {get: function () { return info.keyCode; }});
+        if (ev.repeat !== !!repeat) Object.defineProperty(ev, 'repeat', {get: function () { return !!repeat; }});
       } catch (ignored) { /* read-only properties are fine */ }
       document.dispatchEvent(ev);
+      // Keep the VM's keyboard device in sync even if a host listener misses
+      // the synthetic event. postIOData is idempotent for held keys.
+      if (Scratch.vm && typeof Scratch.vm.postIOData === 'function') {
+        try {
+          // Only key + isDown: the VM's keyCode fix can unpress another key
+          // that shares a code, so keep this path keyed by name alone.
+          Scratch.vm.postIOData('keyboard', {
+            key: key, isDown: type === 'keydown'
+          });
+        } catch (ignored) { /* ignore */ }
+      }
     }
 
+    // Several named controls may share one keyboard key; the key stays down
+    // until the last of them is released.
     press (key) {
-      if (!key || this.held[key]) return;
-      this.held[key] = true;
-      this.fireKey('keydown', key);
+      if (!key) return;
+      var held = this.held[key];
+      if (held) {
+        if (held.release) {
+          // A release is pending the minimum hold. The old holder has already
+          // let go, so this is one continuous hold again: cancel the pending
+          // keyup and keep a single user. Incrementing users here would leak
+          // a reference and the direction key would stay down forever.
+          clearTimeout(held.release);
+          held.release = 0;
+          held.since = Date.now();
+        } else {
+          // A genuinely second simultaneous holder of the same key.
+          held.users++;
+        }
+        return;
+      }
+      var self = this;
+      var state = {users: 1, repeat: 0, release: 0, since: Date.now()};
+      this.held[key] = state;
+      this.fireKey('keydown', key, false);
+      var tick = function () {
+        if (!self.held[key]) return;
+        self.fireKey('keydown', key, true);
+        state.repeat = setTimeout(tick, REPEAT_INTERVAL_MS);
+      };
+      state.repeat = setTimeout(tick, REPEAT_INTERVAL_MS);
     }
 
-    release (key) {
+    release (key, immediate) {
       if (!key || !this.held[key]) return;
+      var state = this.held[key];
+      if (state.users > 1) {
+        state.users--;
+        return;
+      }
+      if (!immediate) {
+        var elapsed = Date.now() - state.since;
+        if (elapsed < MIN_HOLD_MS) {
+          if (state.release) return;
+          var self = this;
+          var finishRelease = function () { self.release(key, true); };
+          state.release = setTimeout(finishRelease, MIN_HOLD_MS - elapsed);
+          return;
+        }
+      }
+      clearTimeout(state.repeat);
+      clearTimeout(state.release);
       delete this.held[key];
       this.fireKey('keyup', key);
     }
 
     releaseAll () {
       var self = this;
-      Object.keys(this.held).forEach(function (k) { self.release(k); });
+      Object.keys(this.held).forEach(function (k) {
+        self.held[k].users = 1;
+        self.release(k, true);
+      });
     }
 
-    /* ---------- blocks ---------- */
+    /* ---------- named controls ---------- */
+
+    // Names work like variable names: adding the same name again updates that
+    // control in place instead of creating a second one.
+    // Blocks in the main workspace whose CONTROL field names this slot.
+    // Flyout templates are rebuilt by refreshToolbox(), so they are excluded.
+    blocksReferencing (slot) {
+      var ws = workspace();
+      if (!ws || typeof ws.getAllBlocks !== 'function') return [];
+      var blocks = ws.getAllBlocks();
+      var found = [];
+      for (var i = 0; i < blocks.length; i++) {
+        var b = blocks[i];
+        if (!b || b.disposed) continue;
+        if (String(b.type || '').indexOf('virtualcontrols_') !== 0) continue;
+        if (inputText(b, 'CONTROL') === slot) found.push(b);
+      }
+      return found;
+    }
+
+    // Matches Blockly.VariableMap.deleteVariableInternal_: group the events
+    // so one undo restores everything, and dispose(true, false) to heal the
+    // stack without leaving a gap.
+    deleteControlBlocks (slot) {
+      var uses = this.blocksReferencing(slot);
+      if (!uses.length) return;
+      var B = window.Blockly;
+      var E = B && B.Events;
+      var existingGroup = false;
+      try { existingGroup = !!(E && E.getGroup && E.getGroup()); } catch (e) { /* ignore */ }
+      try { if (!existingGroup && E && E.setGroup) E.setGroup(true); } catch (e) { /* ignore */ }
+      try {
+        for (var i = 0; i < uses.length; i++) {
+          var b = uses[i];
+          if (b.disposed) continue;
+          try { b.dispose(true, false); } catch (e) {
+            try { b.dispose(); } catch (e2) { /* ignore */ }
+          }
+        }
+      } finally {
+        try { if (!existingGroup && E && E.setGroup) E.setGroup(false); } catch (e) { /* ignore */ }
+      }
+    }
+
+    renameControlBlocks (oldSlot, newSlot) {
+      var uses = this.blocksReferencing(oldSlot);
+      var B = window.Blockly;
+      var E = B && B.Events;
+      try { if (E && E.setGroup) E.setGroup(true); } catch (e) { /* ignore */ }
+      try {
+        for (var i = 0; i < uses.length; i++) {
+          var b = uses[i];
+          if (b.disposed) continue;
+          try { b.setFieldValue(newSlot, 'CONTROL'); } catch (e) { /* ignore */ }
+        }
+      } finally {
+        try { if (E && E.setGroup) E.setGroup(false); } catch (e) { /* ignore */ }
+      }
+    }
+
+    // deleteBlocks is only true for an explicit user deletion. Internal
+    // replacement (addButton/addJoystick) and project restore must never
+    // remove scripts from the workspace.
+    removeControl (slot, deleteBlocks) {
+      var rec = this.controls[slot];
+      if (!rec) return;
+      if (this._drag && this._drag.cfg === rec.cfg) this.endLayoutDrag();
+      if (rec.release) rec.release();
+      if (rec.el.parentNode) rec.el.parentNode.removeChild(rec.el);
+      delete this.controls[slot];
+      delete this.flyoutValues[slot];
+      if (deleteBlocks) this.deleteControlBlocks(slot);
+      this.syncFlyoutDefaults();
+      this.refreshToolbox();
+    }
+
+    // Use Scratch's own prompt modal. scratch-gui assigns
+    // ScratchBlocks.prompt = handlePromptStart, which renders the same React
+    // Prompt component as the "New Variable" dialog. Passing the broadcast
+    // message type makes it hide both the variable scope radios and the cloud
+    // option, leaving just the title, label, input and Cancel / OK.
+    openNameDialog (kind, onDone, defaultValue) {
+      var B = window.Blockly;
+      if (!B || typeof B.prompt !== 'function') return;
+      var title = kind === 'rename' ? 'Rename Control' :
+        (kind === 'joystick' ? 'New Joystick' : 'New Button');
+      B.prompt('Name:', defaultValue || '', function (input) {
+        var name = controlName(input, '');
+        if (name) onDone(name);
+      }, title, B.BROADCAST_MESSAGE_VARIABLE_TYPE);
+    }
+
+    // Renaming stays within the control's own kind, so a button renamed to
+    // a joystick's name leaves that joystick completely untouched.
+    renameControl (oldSlot, newName) {
+      if (!oldSlot || !newName) return;
+      var rec = this.controls[oldSlot];
+      if (!rec) return;
+      var newSlot = slotKey(rec.opcode, newName);
+      if (newSlot === oldSlot) return;
+      if (this.controls[newSlot]) {
+        this.alertNameExists(rec.opcode, newName);
+        return;
+      }
+      delete this.controls[oldSlot];
+      rec.cfg.name = newName;
+      rec.cfg.slot = newSlot;
+      this.controls[newSlot] = rec;
+      if (this.flyoutValues[oldSlot]) {
+        this.flyoutValues[newSlot] = this.flyoutValues[oldSlot];
+        delete this.flyoutValues[oldSlot];
+      }
+      if (rec.label && rec.cfg.opcode === 'addButton' &&
+          rec.label.textContent === slotName(oldSlot)) {
+        rec.label.textContent = newName;
+      }
+      // The dropdown stores the slot key, so references in the workspace
+      // must follow a rename just like Scratch's field_variable by ID.
+      this.renameControlBlocks(oldSlot, newSlot);
+      this.refreshToolbox();
+    }
+
+    // Like Scratch's "New Variable": a duplicate name in the same kind is
+    // refused with the browser's own alert, and nothing is created or reset.
+    controlExists (kind, name) {
+      return !!this.controls[slotKey(kind, name)];
+    }
+
+    alertNameExists (kind, name) {
+      var B = window.Blockly;
+      var msg = B && B.Msg && B.Msg.VARIABLE_ALREADY_EXISTS;
+      var isButton = kind === 'addButton';
+      // Keep Scratch's localized sentence shape but swap its noun, so the
+      // alert says button / joystick rather than variable. Escapes keep this
+      // source file ASCII-only while still matching the Chinese template.
+      var nounZh = isButton ? '\u6309\u94ae' : '\u6447\u6746';
+      var nounEn = isButton ? 'button' : 'joystick';
+      var text;
+      if (msg) {
+        text = String(msg)
+          .replace('\u53d8\u91cf', nounZh)
+          .replace('Variable', isButton ? 'Button' : 'Joystick')
+          .replace('variable', nounEn)
+          .replace('%1', name);
+      } else {
+        text = 'A ' + nounEn + ' named "' + name + '" already exists.';
+      }
+      try { window.alert(text); } catch (e) { /* ignore */ }
+    }
+
+    createButton () {
+      var self = this;
+      this.openNameDialog('button', function (name) {
+        if (self.controlExists('addButton', name)) {
+          self.alertNameExists('addButton', name);
+          return;
+        }
+        self.addButton({NAME: name, LABEL: name, KEY: 'space', X: 170, Y: -90, SIZE: 100});
+      });
+    }
+
+    createJoystick () {
+      var self = this;
+      this.openNameDialog('joystick', function (name) {
+        if (self.controlExists('addJoystick', name)) {
+          self.alertNameExists('addJoystick', name);
+          return;
+        }
+        self.addJoystick({NAME: name, X: -170, Y: -90, SIZE: 100});
+      });
+    }
 
     addButton (args) {
       var layer = this.ensureLayer();
       if (!layer) return;
       var self = this;
-      var key = normalizeKey(args.KEY);
-      var x = finite(args.X, 0);
-      var y = finite(args.Y, 0);
-      var size = clamp(Number(args.SIZE), 24, 200) || 56; // Scratch units
+      var name = controlName(args.NAME, 'A');
+      var slot = slotKey('addButton', name);
+      this.removeControl(slot);
+      var cfg = {
+        name: name, slot: slot, opcode: 'addButton',
+        x: finite(args.X, 0), y: finite(args.Y, 0),
+        size: clamp(Number(args.SIZE), 24, 200) || 100,
+        key: normalizeKey(args.KEY),
+        visible: true
+      };
       var el = document.createElement('div');
       style(el, {
-        display: 'flex', alignItems: 'center', justifyContent: 'center',
         borderRadius: '50%', background: 'rgba(40, 120, 220, 0.55)',
         border: '2px solid rgba(255, 255, 255, 0.85)', color: '#fff',
-        fontWeight: 'bold'
+        fontWeight: 'bold', overflow: 'hidden'
       });
-      el.textContent = String(args.LABEL == null ? '' : args.LABEL) || keyLabel(key);
+      // An absolutely centered label is more reliable than flex centering
+      // inside the scaled stage layer on mobile WebViews.
+      var label = document.createElement('span');
+      style(label, {
+        position: 'absolute', left: '50%', top: '50%',
+        transform: 'translate(-50%, -50%)',
+        lineHeight: '1', whiteSpace: 'nowrap', pointerEvents: 'none'
+      });
+      label.textContent = String(args.LABEL == null ? '' : args.LABEL) || keyLabel(cfg.key);
+      el.appendChild(label);
       var relayout = function () {
-        var px = self.scratchToPixels(size);
-        self.place(el, x, y, px);
-        el.style.fontSize = Math.round(px / 3.2) + 'px';
+        var px = self.scratchToPixels(cfg.size);
+        self.place(el, cfg.x, cfg.y, px);
+        label.style.fontSize = Math.round(px / 3.2) + 'px';
       };
       relayout();
-      el.addEventListener('pointerdown', function (e) {
-        e.preventDefault();
-        e.stopPropagation();
-        self.press(key);
-        var up = function () {
-          self.release(key);
-          window.removeEventListener('pointerup', up);
-          window.removeEventListener('pointercancel', up);
-        };
-        window.addEventListener('pointerup', up);
-        window.addEventListener('pointercancel', up);
+      this.attachControlPointer(el, cfg, relayout, function () {
+        self.press(cfg.key);
+        return {end: function (immediate) { self.release(cfg.key, immediate); }};
       });
       this.inner.appendChild(el);
-      this.controls.push({el: el, relayout: relayout, release: function () { self.release(key); }});
+      this.controls[slot] = {
+        el: el, label: label, cfg: cfg, opcode: 'addButton', relayout: relayout,
+        release: function () { self.release(cfg.key); }
+      };
+      this.refreshToolbox();
     }
 
     addJoystick (args) {
       var layer = this.ensureLayer();
       if (!layer) return;
       var self = this;
-      var x = finite(args.X, 0);
-      var y = finite(args.Y, 0);
-      var size = clamp(Number(args.SIZE), 40, 220) || 110; // Scratch units
+      var name = controlName(args.NAME, 'Joystick');
+      var slot = slotKey('addJoystick', name);
+      this.removeControl(slot);
+      var cfg = {
+        name: name, slot: slot, opcode: 'addJoystick',
+        x: finite(args.X, 0), y: finite(args.Y, 0),
+        size: clamp(Number(args.SIZE), 40, 220) || 100,
+        joystickKeys: {
+          up: 'ArrowUp', down: 'ArrowDown', left: 'ArrowLeft', right: 'ArrowRight'
+        },
+        visible: true
+      };
       var baseRadius = 0;
       var base = document.createElement('div');
       style(base, {
@@ -443,8 +1718,8 @@
       this.inner.appendChild(base);
 
       var relayout = function () {
-        var px = self.scratchToPixels(size);
-        self.place(base, x, y, px);
+        var px = self.scratchToPixels(cfg.size);
+        self.place(base, cfg.x, cfg.y, px);
         baseRadius = px * 0.5;
         var knobSize = Math.round(px * 0.42);
         style(knob, {
@@ -455,27 +1730,21 @@
       };
       relayout();
 
-      var pointerId = null;
       var down = {};
 
       function setDir (d, on) {
-        var key = self.joystickKeys[d];
+        var key = cfg.joystickKeys[d];
         if (!key) return;
         if (on && !down[d]) { down[d] = true; self.press(key); }
         else if (!on && down[d]) { down[d] = false; self.release(key); }
       }
 
-      function end () {
+      function clearDirs () {
         ['up', 'down', 'left', 'right'].forEach(function (d) { setDir(d, false); });
         knob.style.transform = '';
-        pointerId = null;
-        window.removeEventListener('pointermove', move);
-        window.removeEventListener('pointerup', end);
-        window.removeEventListener('pointercancel', end);
       }
 
-      function move (e) {
-        if (pointerId !== null && e.pointerId !== undefined && e.pointerId !== pointerId) return;
+      function update (e) {
         var r = base.getBoundingClientRect();
         // Screen-space radius: pointer coordinates are screen coordinates.
         var screenRadius = (r.width || 1) * 0.5;
@@ -494,30 +1763,69 @@
           (dy * baseRadius * 0.5) + 'px)';
       }
 
-      base.addEventListener('pointerdown', function (e) {
-        e.preventDefault();
-        e.stopPropagation();
-        pointerId = e.pointerId === undefined ? -1 : e.pointerId;
-        window.addEventListener('pointermove', move);
-        window.addEventListener('pointerup', end);
-        window.addEventListener('pointercancel', end);
-        move(e);
+      this.attachControlPointer(base, cfg, relayout, function () {
+        return {move: update, end: clearDirs};
       });
-      this.controls.push({el: base, relayout: relayout, release: end});
+      this.controls[slot] = {
+        el: base, cfg: cfg, opcode: 'addJoystick', relayout: relayout,
+        release: clearDirs
+      };
+      this.refreshToolbox();
+    }
+
+    // The reporter is a name label only; it deliberately reports nothing.
+    controlLabel () {
+      return '';
+    }
+
+    // Addressing blocks use dynamic CONTROL dropdowns; button-only and
+    // joystick-only blocks have their own menus so the two cannot mix.
+    setPosition (args) {
+      var rec = this.controls[String(args.CONTROL || '')];
+      if (!rec) return;
+      rec.cfg.x = finite(args.X, rec.cfg.x);
+      rec.cfg.y = finite(args.Y, rec.cfg.y);
+      if (rec.relayout) rec.relayout();
+      this.setFlyoutValue(rec.cfg.slot, rec.cfg.x, rec.cfg.y);
+    }
+
+    setSize (args) {
+      var rec = this.controls[String(args.CONTROL || '')];
+      if (!rec) return;
+      var lo = rec.opcode === 'addJoystick' ? 40 : 24;
+      var hi = rec.opcode === 'addJoystick' ? 220 : 200;
+      rec.cfg.size = clamp(Number(args.SIZE), lo, hi) || rec.cfg.size;
+      if (rec.relayout) rec.relayout();
+    }
+
+    setButtonKey (args) {
+      var rec = this.controls[String(args.CONTROL || '')];
+      if (!rec || rec.opcode !== 'addButton') return;
+      if (rec.release) rec.release();
+      rec.cfg.key = normalizeKey(args.KEY);
     }
 
     setJoystickKey (args) {
+      var rec = this.controls[String(args.CONTROL || '')];
+      if (!rec || rec.opcode !== 'addJoystick') return;
       var d = String(args.DIRECTION).toLowerCase();
-      if (!this.joystickKeys.hasOwnProperty(d)) return;
-      this.joystickKeys[d] = normalizeKey(args.KEY);
+      if (!rec.cfg.joystickKeys.hasOwnProperty(d)) return;
+      if (rec.release) rec.release();
+      rec.cfg.joystickKeys[d] = normalizeKey(args.KEY);
     }
 
+    // Internal reset used when the extension is torn down; it is not a block.
     clearControls () {
       this.releaseAll();
-      this.controls.forEach(function (c) {
-        if (c.el.parentNode) c.el.parentNode.removeChild(c.el);
-      });
-      this.controls = [];
+      this.endLayoutDrag();
+      var names = Object.keys(this.controls);
+      for (var i = 0; i < names.length; i++) {
+        var rec = this.controls[names[i]];
+        if (rec.el.parentNode) rec.el.parentNode.removeChild(rec.el);
+      }
+      this.controls = {};
+      this.flyoutValues = {};
+      this.syncFlyoutDefaults();
       this.stopSync();
       if (this.layer && this.layer.parentNode) this.layer.parentNode.removeChild(this.layer);
       this.layer = null;
@@ -526,16 +1834,21 @@
       this.baseW = 0;
       this.baseH = 0;
       this._stageKey = '';
+      this.saveState();
+      this.refreshToolbox();
     }
 
-    showControls () {
-      var layer = this.ensureLayer();
-      if (layer) layer.style.display = '';
+    // Show or hide exactly the control picked in the dropdown, like Scratch's
+    // "show variable [v]" / "hide variable [v]". The layer itself is never
+    // hidden, so other controls keep their own visibility.
+    showControls (args) {
+      this.setControlVisible(this.controlId(String(args.CONTROL || '')), true);
+      this.refreshToolbox();
     }
 
-    hideControls () {
-      var layer = this.ensureLayer();
-      if (layer) layer.style.display = 'none';
+    hideControls (args) {
+      this.setControlVisible(this.controlId(String(args.CONTROL || '')), false);
+      this.refreshToolbox();
     }
   }
 
