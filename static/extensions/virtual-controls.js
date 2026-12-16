@@ -51,6 +51,59 @@
     'Tab': {code: 'Tab', keyCode: 9}
   };
 
+  // Localization uses TurboWarp's standard extension API: every visible
+  // string is Scratch.translate({id, default, description}) and the
+  // translations live in a locale -> {id: message} table registered
+  // with Scratch.translate.setup(). English is the `default` message so
+  // it needs no entries. Chinese is bundled locally because a URL-loaded
+  // extension is not in the official gallery's Transifex catalogue;
+  // without it `missingTranslation: 'ignore'` would fall back to English.
+  // Chinese strings are escaped to keep this source ASCII-only.
+  var ZH_CN = {
+    'virtualcontrols.category': '\u865a\u62df\u6309\u952e',
+    'virtualcontrols.create.button': '\u521b\u5efa\u6309\u94ae',
+    'virtualcontrols.create.joystick': '\u521b\u5efa\u6447\u6746',
+    'virtualcontrols.blocks.setPosition': '\u8bbe\u7f6e [CONTROL] x: [X] y: [Y]',
+    'virtualcontrols.blocks.setSize': '\u8bbe\u7f6e [CONTROL] \u5927\u5c0f [SIZE]',
+    'virtualcontrols.blocks.setButtonKey': '\u8bbe\u7f6e [CONTROL] \u6309\u952e [KEY]',
+    'virtualcontrols.blocks.setJoystickKey': '\u8bbe\u7f6e [CONTROL] [DIRECTION] \u65b9\u5411\u6309\u952e [KEY]',
+    'virtualcontrols.blocks.angle': '[CONTROL] \u7684\u89d2\u5ea6',
+    'virtualcontrols.blocks.show': '\u663e\u793a [CONTROL]',
+    'virtualcontrols.blocks.hide': '\u9690\u85cf [CONTROL]',
+    'virtualcontrols.menu.noControls': '\uff08\u5148\u521b\u5efa\u4e00\u4e2a\u63a7\u4ef6\uff09',
+    'virtualcontrols.menu.rename': '\u91cd\u547d\u540d\u63a7\u4ef6',
+    'virtualcontrols.menu.delete': '\u5220\u9664\u63a7\u4ef6\u300c{name}\u300d',
+    'virtualcontrols.dialog.newButton': '\u65b0\u6309\u94ae',
+    'virtualcontrols.dialog.newJoystick': '\u65b0\u6447\u6746',
+    'virtualcontrols.dialog.rename': '\u91cd\u547d\u540d\u63a7\u4ef6',
+    'virtualcontrols.dialog.nameLabel': '\u540d\u79f0\uff1a',
+    'virtualcontrols.alert.existsButton': '\u5df2\u7ecf\u5b58\u5728\u540d\u4e3a\u300c{name}\u300d\u7684\u6309\u94ae\u3002',
+    'virtualcontrols.alert.existsJoystick': '\u5df2\u7ecf\u5b58\u5728\u540d\u4e3a\u300c{name}\u300d\u7684\u6447\u6746\u3002',
+    'virtualcontrols.key.space': '\u7a7a\u683c',
+    'virtualcontrols.key.any': '\u4efb\u610f\u952e',
+  };
+  var TRANSLATIONS = {
+    'zh-cn': ZH_CN, 'zh': ZH_CN, 'zh-CN': ZH_CN,
+    'en': {}
+  };
+
+  // Thin wrapper so a missing/broken translate API cannot break the
+  // extension. `default` is always the English source string.
+  function T (id, defaultText, description, args) {
+    var translate = Scratch.translate;
+    if (typeof translate === 'function') {
+      try {
+        return String(translate({id: id, default: defaultText,
+          description: description}, args || {}));
+      } catch (e) { /* fall through to the English default */ }
+    }
+    var text = defaultText;
+    if (args) Object.keys(args).forEach(function (k) {
+      text = text.split('{' + k + '}').join(args[k]);
+    });
+    return text;
+  }
+
   // The palette is split into a button section and a joystick section, each
   // led by its own create button, like Scratch's variable / list category.
   // They share one implementation per operation (via `func`), but have their
@@ -58,7 +111,9 @@
   var SECTIONS = [
     {
       kind: 'addButton',
-      createText: 'Create a Button',
+      createId: 'virtualcontrols.create.button',
+      createDefault: 'Create a Button',
+      createDesc: 'Button in the palette that creates a new virtual button',
       callbackKey: 'VIRTUAL_CONTROLS_CREATE_BUTTON',
       menu: 'buttons',
       colours: null, // inherit the category colours
@@ -69,14 +124,17 @@
     },
     {
       kind: 'addJoystick',
-      createText: 'Create a Joystick',
+      createId: 'virtualcontrols.create.joystick',
+      createDefault: 'Create a Joystick',
+      createDesc: 'Button in the palette that creates a new virtual joystick',
       callbackKey: 'VIRTUAL_CONTROLS_CREATE_JOYSTICK',
       menu: 'joysticks',
       // Same blue family, a little deeper, like variables vs lists.
       colours: {color1: '#4C82E0', color2: '#3362B8', color3: '#2E559E'},
       blocks: {
         label: 'joystickLabel', position: 'setJoystickPosition', size: 'setJoystickSize',
-        key: 'setJoystickKey', show: 'showJoystick', hide: 'hideJoystick'
+        key: 'setJoystickKey', angle: 'joystickAngle',
+        show: 'showJoystick', hide: 'hideJoystick'
       }
     }
   ];
@@ -127,6 +185,22 @@
 
   function keyLabel (key) {
     return key === ' ' ? 'space' : String(key);
+  }
+
+  // Reporter values use Scratch's own key names, the same spellings accepted
+  // by the "set key" blocks, rather than the DOM KeyboardEvent.key values.
+  var DISPLAY_KEY_NAMES = {
+    ' ': 'space',
+    'Enter': 'enter',
+    'ArrowUp': 'up arrow', 'ArrowDown': 'down arrow',
+    'ArrowLeft': 'left arrow', 'ArrowRight': 'right arrow',
+    'Shift': 'shift', 'Control': 'control', 'Alt': 'alt',
+    'Escape': 'escape', 'Backspace': 'backspace', 'Tab': 'tab',
+    'any': 'any'
+  };
+  function keyDisplayName (key) {
+    if (key === null || key === undefined) return '';
+    return DISPLAY_KEY_NAMES[key] || String(key);
   }
 
   function keyInfo (key) {
@@ -379,6 +453,7 @@
       // extension is registered. Install the block/field hooks synchronously;
       // waiting for the first animation frame leaves those blocks with the
       // original dropdown rendering forever.
+      this.setupTranslations();
       this.installControlNameField();
       this.installProjectHooks();
       var runtime = Scratch.vm && Scratch.vm.runtime;
@@ -484,6 +559,25 @@
       return SCRIPT_URL;
     }
 
+    // Register the bundled translations through the official extension API.
+    // TurboWarp's createTranslate() installs its own LOCALE_CHANGED handler
+    // that calls translate.setup({}) and clears the table; ours is registered
+    // later, so it runs afterwards and restores the table before the VM's
+    // refreshBlocks() rebuilds the block definitions.
+    setupTranslations () {
+      var translate = Scratch.translate;
+      if (!translate || typeof translate.setup !== 'function') return;
+      try { translate.setup(TRANSLATIONS); } catch (e) { return; }
+      var runtime = Scratch.vm && Scratch.vm.runtime;
+      if (!runtime || typeof runtime.on !== 'function' || runtime._vcL10nHooked) return;
+      runtime._vcL10nHooked = true;
+      var self = this;
+      runtime.on('LOCALE_CHANGED', function () {
+        try { translate.setup(TRANSLATIONS); } catch (e) { /* ignore */ }
+        try { self.refreshToolbox(); } catch (e) { /* ignore */ }
+      });
+    }
+
     installProjectHooks () {
       var vm = Scratch.vm;
       var self = this;
@@ -567,7 +661,7 @@
       SECTIONS.forEach(function (section) {
         var op = section.blocks;
         var colours = section.colours;
-        function push (opcode, func, text, args, isReporter) {
+        function push (opcode, func, text, args, isReporter, extra) {
           var item = {
             opcode: opcode,
             func: func,
@@ -578,6 +672,7 @@
               CONTROL: {type: ArgumentType.STRING, menu: section.menu}
             }, args || {})
           };
+          if (extra) Object.assign(item, extra);
           if (colours) {
             item.color1 = colours.color1;
             item.color2 = colours.color2;
@@ -588,31 +683,49 @@
         // A round reporter that reports nothing. It only carries the name and
         // the flyout checkbox, like a variable block.
         push(op.label, 'controlLabel', '[CONTROL]', null, true);
-        push(op.position, 'setPosition', 'set [CONTROL] x: [X] y: [Y]', {
+        push(op.position, 'setPosition', T('virtualcontrols.blocks.setPosition', 'set [CONTROL] x: [X] y: [Y]', 'Command that sets a control position'), {
           X: {type: ArgumentType.NUMBER, defaultValue: 0},
           Y: {type: ArgumentType.NUMBER, defaultValue: 0}
         });
-        push(op.size, 'setSize', 'set [CONTROL] size [SIZE]', {
+        push(op.size, 'setSize', T('virtualcontrols.blocks.setSize', 'set [CONTROL] size [SIZE]', 'Command that sets a control size'), {
           SIZE: {type: ArgumentType.NUMBER, defaultValue: 100}
         });
         if (section.kind === 'addButton') {
-          push(op.key, 'setButtonKey', 'set [CONTROL] key [KEY]', {
+          push(op.key, 'setButtonKey', T('virtualcontrols.blocks.setButtonKey', 'set [CONTROL] key [KEY]', 'Command that sets the keyboard key sent by a button'), {
             KEY: {type: ArgumentType.STRING, defaultValue: 'space'}
           });
         } else {
           // DIRECTION is a plain dropdown field so it stays editable instead
           // of rendering as an opaque reporter input.
-          push(op.key, 'setJoystickKey', 'set [CONTROL] [DIRECTION] key [KEY]', {
+          push(op.key, 'setJoystickKey', T('virtualcontrols.blocks.setJoystickKey', 'set [CONTROL] [DIRECTION] key [KEY]', 'Command that sets one direction key of a joystick'), {
             DIRECTION: {type: ArgumentType.STRING, menu: 'direction', defaultValue: 'up'},
-            KEY: {type: ArgumentType.STRING, defaultValue: 'up'}
+            KEY: {type: ArgumentType.STRING, defaultValue: 'up arrow'}
           });
+          // Like "x position of [Sprite v]": a reporter with a square
+          // dropdown for the joystick name. disableMonitor keeps the VM's
+          // _buildBlockJSON from adding a variable-style checkbox to it.
+          push(op.angle, 'joystickAngle', T('virtualcontrols.blocks.angle', 'angle of [CONTROL]', 'Reporter for the angle a joystick is pushed in'), null, true,
+            {disableMonitor: true});
         }
-        push(op.show, 'showControls', 'show [CONTROL]');
-        push(op.hide, 'hideControls', 'hide [CONTROL]');
+        push(op.show, 'showControls', T('virtualcontrols.blocks.show', 'show [CONTROL]', 'Command that shows one control'));
+        push(op.hide, 'hideControls', T('virtualcontrols.blocks.hide', 'hide [CONTROL]', 'Command that hides one control'));
+      });
+      // Scratch's "key pressed?" uses a shadow reporter for its key menu, so
+      // the menu is a round ellipse rather than a square dropdown field.
+      // Register our own so the option list can be customized.
+      blocks.push({
+        opcode: 'keyOption',
+        func: 'keyOption',
+        blockType: BlockType.REPORTER,
+        text: '[KEY_OPTION]',
+        hideFromPalette: true,
+        arguments: {
+          KEY_OPTION: {type: ArgumentType.STRING, menu: 'keys', defaultValue: 'space'}
+        }
       });
       return {
         id: 'virtualcontrols',
-        name: 'Virtual Controls',
+        name: T('virtualcontrols.category', 'Virtual Controls', 'Name of the extension category in the block palette'),
         color1: '#4C97FF',
         color2: '#3373CC',
         color3: '#2E62B0',
@@ -627,7 +740,9 @@
           control: {acceptReporters: false, items: 'controlMenu'},
           buttons: {acceptReporters: false, items: 'buttonMenu'},
           joysticks: {acceptReporters: false, items: 'joystickMenu'},
-          direction: {acceptReporters: false, items: ['up', 'down', 'left', 'right']}
+          direction: {acceptReporters: false, items: 'directionMenu'},
+          // The elliptical shadow's field, like the "key pressed?" dropdown.
+          keys: {acceptReporters: false, items: 'keyMenu'}
         }
       };
     }
@@ -647,13 +762,52 @@
     }
 
     menuItems (slots) {
-      if (!slots.length) return [{text: '(create a control first)', value: ''}];
+      if (!slots.length) return [{text: T('virtualcontrols.menu.noControls', '(create a control first)', 'Hint shown in a dropdown when no controls exist'), value: ''}];
       return slots.map(function (s) { return {text: slotName(s), value: s}; });
     }
 
     controlMenu () { return this.menuItems(this.namesOf(null)); }
     buttonMenu () { return this.menuItems(this.namesOf('addButton')); }
     joystickMenu () { return this.menuItems(this.namesOf('addJoystick')); }
+
+    // Direction choices display as arrow glyphs, keeping the internal values
+    // used by cfg.joystickKeys.
+    directionMenu () {
+      return [
+        {text: '\u2191', value: 'up'},
+        {text: '\u2193', value: 'down'},
+        {text: '\u2192', value: 'right'},
+        {text: '\u2190', value: 'left'}
+      ];
+    }
+
+    // Ordered like Scratch's key menu, then the extra keys at the very end.
+    // "any" sits between the arrow keys and the digits. Values are Scratch
+    // key names; normalizeKey() maps them to DOM KeyboardEvent.key values.
+    keyMenu () {
+      var B = window.Blockly;
+      var anyText = B && B.Msg &&
+        (B.Msg.SENSING_KEYOPTION_ANY || B.Msg.SENSING_KEYOPTIONS_ANY) || T('virtualcontrols.key.any', 'any', 'The any-key option in the key dropdown');
+      var items = [
+        {text: T('virtualcontrols.key.space', 'space', 'The space key option in the key dropdown'), value: 'space'},
+        {text: '\u2191', value: 'up arrow'},
+        {text: '\u2193', value: 'down arrow'},
+        {text: '\u2192', value: 'right arrow'},
+        {text: '\u2190', value: 'left arrow'},
+        {text: anyText, value: 'any'}
+      ];
+      for (var i = 0; i <= 9; i++) items.push({text: String(i), value: String(i)});
+      for (var c = 97; c <= 122; c++) {
+        var ch = String.fromCharCode(c);
+        items.push({text: ch, value: ch});
+      }
+      ['enter', 'shift', 'control', 'alt', 'escape', 'backspace', 'tab'].forEach(function (k) {
+        items.push({text: k, value: k});
+      });
+      return items;
+    }
+
+    keyOption (args) { return String((args && args.KEY_OPTION) || ''); }
 
     /* ---------- coordinate conversion ---------- */
 
@@ -785,7 +939,8 @@
       if (!x || typeof x === 'string' || !x.getAttribute) return false;
       var id = x.getAttribute('id') || '';
       var text = x.getAttribute('text') || '';
-      return /virtualcontrols/i.test(id) || /virtual controls/i.test(text);
+      return /virtualcontrols/i.test(id) || /virtual controls/i.test(text) ||
+        text === T('virtualcontrols.category', 'Virtual Controls', 'Name of the extension category in the block palette');
     }
 
     isCategoryLabel (x) {
@@ -845,7 +1000,7 @@
       var self = this;
       SECTIONS.forEach(function (section, index) {
         if (index) out.push(self.element('sep', {gap: '24'}));
-        out.push(self.buttonNode(section.createText, section.callbackKey));
+        out.push(self.buttonNode(T(section.createId, section.createDefault, section.createDesc), section.callbackKey));
         var op = section.blocks;
         var names = self.namesOf(section.kind);
         if (!names.length) return;
@@ -863,10 +1018,14 @@
           ['SIZE', 'math_number', 'NUM', rec ? rec.cfg.size : 100]
         ]));
         if (section.kind === 'addButton') {
-          out.push(self.commandNode(op.key, first, [['KEY', 'text', 'TEXT', 'space']]));
+          out.push(self.commandNode(op.key, first, [
+            ['KEY', 'virtualcontrols_keyOption', 'KEY_OPTION', 'space']
+          ]));
         } else {
-          out.push(self.commandNode(op.key, first, [['KEY', 'text', 'TEXT', 'up']],
-            [['DIRECTION', 'up']]));
+          out.push(self.commandNode(op.key, first, [
+            ['KEY', 'virtualcontrols_keyOption', 'KEY_OPTION', 'up arrow']
+          ], [['DIRECTION', 'up']]));
+          out.push(self.commandNode(op.angle, first));
         }
         out.push(self.commandNode(op.show, first));
         out.push(self.commandNode(op.hide, first));
@@ -1261,7 +1420,7 @@
           var current = String(field.getValue ? field.getValue() : field.value_);
           if (this.isInFlyout) {
             options.push({
-              text: 'Rename Control', enabled: true,
+              text: T('virtualcontrols.menu.rename', 'Rename Control', 'Right-click menu item that renames a control'), enabled: true,
               callback: function () {
                 self.openNameDialog('rename', function (name) {
                   self.renameControl(current, name);
@@ -1269,7 +1428,7 @@
               }
             });
             options.push({
-              text: 'Delete Control "' + slotName(current) + '"', enabled: true,
+              text: T('virtualcontrols.menu.delete', 'Delete Control "{name}"', 'Right-click menu item that deletes the named control', {name: slotName(current)}), enabled: true,
               callback: function () {
                 // Scratch deletes every use of a variable with it; do the
                 // same for blocks already dragged into the workspace.
@@ -1985,9 +2144,15 @@
     openNameDialog (kind, onDone, defaultValue) {
       var B = window.Blockly;
       if (!B || typeof B.prompt !== 'function') return;
-      var title = kind === 'rename' ? 'Rename Control' :
-        (kind === 'joystick' ? 'New Joystick' : 'New Button');
-      B.prompt('Name:', defaultValue || '', function (input) {
+      var title = kind === 'rename' ?
+        T('virtualcontrols.dialog.rename', 'Rename Control',
+          'Title of the rename control dialog') :
+        (kind === 'joystick' ?
+          T('virtualcontrols.dialog.newJoystick', 'New Joystick',
+            'Title of the new joystick dialog') :
+          T('virtualcontrols.dialog.newButton', 'New Button',
+            'Title of the new button dialog'));
+      B.prompt(T('virtualcontrols.dialog.nameLabel', 'Name:', 'Label of the name field in the new control dialog'), defaultValue || '', function (input) {
         var name = controlName(input, '');
         if (name) onDone(name);
       }, title, B.BROADCAST_MESSAGE_VARIABLE_TYPE);
@@ -2030,24 +2195,13 @@
     }
 
     alertNameExists (kind, name) {
-      var B = window.Blockly;
-      var msg = B && B.Msg && B.Msg.VARIABLE_ALREADY_EXISTS;
-      var isButton = kind === 'addButton';
-      // Keep Scratch's localized sentence shape but swap its noun, so the
-      // alert says button / joystick rather than variable. Escapes keep this
-      // source file ASCII-only while still matching the Chinese template.
-      var nounZh = isButton ? '\u6309\u94ae' : '\u6447\u6746';
-      var nounEn = isButton ? 'button' : 'joystick';
-      var text;
-      if (msg) {
-        text = String(msg)
-          .replace('\u53d8\u91cf', nounZh)
-          .replace('Variable', isButton ? 'Button' : 'Joystick')
-          .replace('variable', nounEn)
-          .replace('%1', name);
-      } else {
-        text = 'A ' + nounEn + ' named "' + name + '" already exists.';
-      }
+      var text = kind === 'addButton' ?
+        T('virtualcontrols.alert.existsButton',
+          'A button named "{name}" already exists.',
+          'Alert shown when a button with that name already exists', {name: name}) :
+        T('virtualcontrols.alert.existsJoystick',
+          'A joystick named "{name}" already exists.',
+          'Alert shown when a joystick with that name already exists', {name: name});
       try { window.alert(text); } catch (e) { /* ignore */ }
     }
 
@@ -2195,6 +2349,9 @@
       relayout();
 
       var down = {};
+      // Continuous tilt for the angle reporter, in the same units as update():
+      // dx right, dy down, both clamped to the unit circle.
+      var tilt = {x: 0, y: 0, active: false};
 
       function setDir (d, on) {
         var key = cfg.joystickKeys[d];
@@ -2205,6 +2362,7 @@
 
       function clearDirs () {
         ['up', 'down', 'left', 'right'].forEach(function (d) { setDir(d, false); });
+        tilt.x = 0; tilt.y = 0; tilt.active = false;
         knob.style.transform = '';
       }
 
@@ -2222,6 +2380,8 @@
         setDir('down', dy > DEAD_ZONE);
         setDir('left', dx < -DEAD_ZONE);
         setDir('right', dx > DEAD_ZONE);
+        tilt.x = dx; tilt.y = dy;
+        tilt.active = Math.abs(dx) > DEAD_ZONE || Math.abs(dy) > DEAD_ZONE;
         // Knob lives in the scaled inner box, so use the base-space radius.
         knob.style.transform = 'translate(' + (dx * baseRadius * 0.5) + 'px, ' +
           (dy * baseRadius * 0.5) + 'px)';
@@ -2232,6 +2392,8 @@
       });
       this.controls[slot] = {
         el: base, cfg: cfg, opcode: 'addJoystick', relayout: relayout,
+        // Live direction state for the reporter; cleared by clearDirs().
+        directions: down, tilt: tilt,
         release: clearDirs
       };
       this.refreshToolbox();
@@ -2251,7 +2413,19 @@
       } else if (rec.outputs) {
         keys = Object.keys(rec.outputs);
       }
-      return keys.map(keyLabel).join(', ');
+      return keys.map(keyDisplayName).join(', ');
+    }
+
+    // Report the push angle in Scratch's direction convention: 0 = up,
+    // 90 = right, 180 = down, -90 = left. Uses the continuous tilt so
+    // diagonals get their real angle, not a quantized 45-degree guess.
+    joystickAngle (args) {
+      var rec = this.controls[String((args && args.CONTROL) || '')];
+      if (!rec || rec.opcode !== 'addJoystick' || !rec.tilt || !rec.tilt.active) return '';
+      var deg = Math.atan2(rec.tilt.x, -rec.tilt.y) * 180 / Math.PI;
+      deg = Math.round(deg);
+      if (deg === -180) deg = 180;
+      return String(deg);
     }
 
     // Addressing blocks use dynamic CONTROL dropdowns; button-only and
