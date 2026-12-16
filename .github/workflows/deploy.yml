@@ -70,11 +70,7 @@ jobs:
           TRANSLATIONS = {
               'zh-cn': {
                   'touch-pinch-zoom/@name': '双指缩放',
-                  'touch-pinch-zoom/@description': '双指捏合缩放积木区；造型画布上第二根手指进入缩放，拖动即绘制，直接抬起则补点。'
-              },
-              'zh-tw': {
-                  'touch-pinch-zoom/@name': '雙指縮放',
-                  'touch-pinch-zoom/@description': '雙指捏合縮放積木區；造型畫布上第二根手指進入縮放，拖動即繪製，直接抬起則補點。'
+                  'touch-pinch-zoom/@description': '双指捏合缩放积木区和造型画布。'
               }
           }
           p = root / 'src/addons/generated/l10n-settings-entries.js'
