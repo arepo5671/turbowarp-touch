@@ -1,0 +1,20 @@
+{
+  "editorOnly": true,
+  "name": "Responsive Editor Layout",
+  "userscripts": [
+    {
+      "url": "userscript.js"
+    }
+  ],
+  "userstyles": [
+    {
+      "url": "userstyle.css"
+    }
+  ],
+  "settings": [],
+  "tags": [
+    "recommended"
+  ],
+  "enabledByDefault": true,
+  "dynamicDisable": true
+}
