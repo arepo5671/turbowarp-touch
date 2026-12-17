@@ -1,7 +1,6 @@
 {
   "editorOnly": true,
   "name": "Touch Pinch Zoom",
-  "description": "Two-finger pinch zooms the blocks workspace and costume canvas.",
   "userscripts": [
     {
       "url": "userscript.js"
