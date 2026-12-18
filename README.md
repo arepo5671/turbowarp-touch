@@ -1,4 +1,4 @@
-A fork of TurboWarp's `scratch-gui` with a built-in touch adaptation addon, packaged for Android.
+This is a TurboWarp mobile adaptation fork.
 
 ## Differences from upstream
 
