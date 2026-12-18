@@ -1,18 +1,20 @@
-/* Scale to fit, then let flex stretch absorb the extra design-space.
-   Width/height are derived from the live viewport by CSS itself, so a browser
-   chrome / fullscreen change cannot leave stale blank margins behind. */
+/* Every rule is gated on an attribute that userscript.js sets only AFTER it has
+   computed the variables. If the script fails to run (or the addon is disabled),
+   nothing here applies and the editor falls back to its normal, scrollable
+   1024x640 layout instead of being squeezed into the viewport. */
 
-html, body {
+html[data-tw-responsive], html[data-tw-responsive] body {
   overflow: hidden !important;
   width: 100% !important;
   height: 100% !important;
   margin: 0 !important;
 }
 
-[class*="gui_page-wrapper"] {
-  /* (viewport / scale) === design-space size, recomputed by the browser. */
-  width: calc(var(--tw-vw, 100vw) / var(--tw-fit, 1)) !important;
-  height: calc(var(--tw-vh, 100vh) / var(--tw-fit, 1)) !important;
+html[data-tw-responsive] [class*="gui_page-wrapper"] {
+  /* Concrete pixel values, written by userscript.js. No calc(length / var),
+     which some customized WebViews drop entirely. */
+  width: var(--tw-page-w, 1024px) !important;
+  height: var(--tw-page-h, 640px) !important;
   min-width: 0 !important;
   min-height: 0 !important;
   position: absolute !important;
@@ -22,10 +24,10 @@ html, body {
   transform-origin: top left !important;
 }
 
-[class*="gui_body-wrapper"] { flex-grow: 1 !important; min-height: 0 !important; }
-[class*="gui_flex-wrapper"] { width: 100% !important; height: 100% !important; }
+html[data-tw-responsive] [class*="gui_body-wrapper"] { flex-grow: 1 !important; min-height: 0 !important; }
+html[data-tw-responsive] [class*="gui_flex-wrapper"] { width: 100% !important; height: 100% !important; }
 
-[class*="gui_editor-wrapper"] {
+html[data-tw-responsive] [class*="gui_editor-wrapper"] {
   flex-basis: 0 !important;
   flex-grow: 1 !important;
   flex-shrink: 1 !important;
@@ -33,7 +35,7 @@ html, body {
 }
 
 /* Keep the tab row full width: capping it would squeeze the find-bar's input. */
-[class*="gui_tab-list"] { width: 100% !important; }
-[class*="blocks_blocks"] { min-width: 0 !important; }
-[class*="gui_menu-bar-position"] { width: 100% !important; }
-[class*="menu-bar_main-menu"] { flex-wrap: nowrap !important; }
+html[data-tw-responsive] [class*="gui_tab-list"] { width: 100% !important; }
+html[data-tw-responsive] [class*="blocks_blocks"] { min-width: 0 !important; }
+html[data-tw-responsive] [class*="gui_menu-bar-position"] { width: 100% !important; }
+html[data-tw-responsive] [class*="menu-bar_main-menu"] { flex-wrap: nowrap !important; }
