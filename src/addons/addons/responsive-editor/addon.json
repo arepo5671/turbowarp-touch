@@ -1,5 +1,5 @@
 {
-  "editorOnly": true,
+  "noTranslations": true,
   "name": "Responsive Editor Layout",
   "userscripts": [
     {
