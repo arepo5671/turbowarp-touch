@@ -2243,8 +2243,8 @@
       };
       var el = document.createElement('div');
       style(el, {
-        borderRadius: '50%', background: 'rgba(40, 120, 220, 0.55)',
-        border: '2px solid rgba(255, 255, 255, 0.85)', color: '#fff',
+        borderRadius: '50%', background: 'rgba(20, 20, 30, 0.35)',
+        border: '2px solid rgba(255, 255, 255, 0.7)', color: '#fff',
         fontWeight: 'bold', overflow: 'hidden'
       });
       // An absolutely centered label is more reliable than flex centering
