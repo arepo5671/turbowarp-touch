@@ -150,23 +150,21 @@ jobs:
                 tags: ['touch'],
                 incompatibleWithScratch: true,
                 featured: true
-            },
-        '''.replace('__EXT_URL__', ext_url).replace('__ICON_URL__', default_icon)
-        if "extensionId: 'virtualcontrols'" not in t:
-            marker = 'export default [\n'
-            assert marker in t
-            t = t.replace(marker, marker + lib_entry, 1)
-        else:
-            t = re.sub(r"extensionURL: '[^']*virtual-controls\.js'", f"extensionURL: '{ext_url}'", t)
-            m = re.search(r"(    \{\n        name: 'Virtual Controls',[\s\S]*?\n    \},)", t)
-            assert m, 'Virtual Controls library entry not found'
-            block = m.group(1)
-            if re.search(r"\n\s*iconURL: [^\n]+,", block):
-                block = re.sub(r"\n\s*iconURL: [^\n]+,", f"\n        iconURL: '{default_icon}',", block)
-            else:
-                block = block.replace(f"        extensionURL: '{ext_url}',",
-                    f"        extensionURL: '{ext_url}',\n        iconURL: '{default_icon}',")
-            t = t[:m.start(1)] + block + t[m.end(1):]
+            }'''.replace('__EXT_URL__', ext_url).replace('__ICON_URL__', default_icon)
+        # Normal position: append at the END of the library array, after all the
+        # built-in extensions. Converge idempotently: strip any existing copy (also
+        # handles builds where it used to be pinned first), then append once.
+        start = t.index('export default [')
+        end = t.index('\n];', start) + len('\n];')
+        arr = t[start:end]
+        arr = re.sub(r"\n    \{\n        name: 'Virtual Controls',[\s\S]*?\n    \},?", '', arr, count=1)
+        body = arr[len('export default [\n'):-len('\n];')].rstrip()
+        if body.endswith(','):
+            body = body[:-1].rstrip()
+        assert body.endswith('}'), 'extension library array body has unexpected ending'
+        arr = 'export default [\n' + body + ',\n' + lib_entry + '\n];'
+        t = t[:start] + arr + t[end:]
+        assert t.count("extensionId: 'virtualcontrols'") == 1
         p.write_text(t)
 
         # Unsandboxed extension: our own origin must be trusted, otherwise it runs in an iframe.
@@ -201,15 +199,15 @@ jobs:
       run: |
         cp build/index.html build/player.html
         cp build/editor.html build/index.html
-    - name: Set auto-fit mobile viewport scale (native scaling)
+    - name: Set auto-fit mobile viewport scale (native + CSS fallback)
       run: |
         python3 - <<'PY'
         import pathlib, re, shutil
 
-        # Native viewport scaling, fully automatic: one tiny inline <script> in <head>
-        # reads the device's own screen size and scales the 1024x640 editor to fit.
-        # No panel, no saved preference, no URL override, no CSS transform, no addon
-        # runner, no l10n wait -- nothing a customized mobile WebView can stall on.
+        # Native viewport scaling with a CSS-transform fallback for WebViews that
+        # ignore `initial-scale < 1` (a known Android WebView behavior, especially with
+        # useWideViewPort). Everything is inline in <head>: no webpack chunk, no addon
+        # runner, no l10n wait, no CSS calc(length / var(number)).
         #
         # Build-time fallback in case the script never runs:
         DEFAULT = 0.5
@@ -218,21 +216,18 @@ jobs:
 
         root = pathlib.Path('.')
 
-        # Retire the responsive-editor addon entirely: no registration, no leftover
-        # sources that could be picked up by a future pull.js run.
+        # Retire the responsive-editor addon entirely.
         shutil.rmtree(root / 'src/addons/addons/responsive-editor', ignore_errors=True)
 
         SCRIPT = r'''<script id="tw-viewport-control">
         (function () {
           var DW = 1024, DH = 640, MIN = 0.2, MAX = 2;
-          var last = null;
+          var lastScale = null, cssMode = false, styleEl = null;
 
           function dims() {
             var w = (window.screen && screen.width) || 0;
             var h = (window.screen && screen.height) || 0;
             if (!w || !h) return null;
-            // Some customized WebViews keep screen.width/height in portrait even after
-            // rotation. Use the orientation angle to swap them in that case.
             var a = (screen.orientation && screen.orientation.angle);
             if (a === undefined || a === null) a = window.orientation || 0;
             if ((Math.abs(a) === 90 || Math.abs(a) === 270) && w < h) {
@@ -240,33 +235,96 @@ jobs:
             }
             return [w, h];
           }
-
-          function apply() {
-            var d = dims();
-            if (!d) return;
-            var s = Math.min(MAX, Math.max(MIN, Math.min(d[0] / DW, d[1] / DH)));
-            if (last !== null && Math.abs(s - last) < 0.0001) return;
-            last = s;
+          function clamp(v) { return Math.min(MAX, Math.max(MIN, v)); }
+          function setMeta(s) {
             var m = document.querySelector('meta[name="viewport"]');
             if (!m) {
               m = document.createElement('meta');
               m.name = 'viewport';
               document.head.insertBefore(m, document.head.firstChild);
             }
-            // "user-scalable=no" matches what the pinch-zoom addon wants, so it will
-            // leave our meta alone instead of rewriting it on DOMContentLoaded.
             m.setAttribute('content', 'width=device-width, initial-scale=' + s +
               ', maximum-scale=' + s + ', user-scalable=no');
           }
+          function actualScale() {
+            if (window.visualViewport && visualViewport.scale) return visualViewport.scale;
+            var d = dims();
+            return d ? document.documentElement.clientWidth / d[0] : 1;
+          }
+
+          // CSS fallback: same geometry as native scaling, but done in the render layer
+          // so a WebView that ignores the meta still gets a fully fitted editor.
+          var CSS_RULES = [
+            'html, body { overflow: hidden !important; width: 100% !important; height: 100% !important; margin: 0 !important; }',
+            '[class*="gui_page-wrapper"] {',
+            '  width: __W__px !important; height: __H__px !important;',
+            '  min-width: 0 !important; min-height: 0 !important;',
+            '  position: absolute !important; top: 0 !important; left: 0 !important;',
+            '  transform: scale(__S__) !important; transform-origin: top left !important;',
+            '}',
+            '[class*="gui_body-wrapper"] { flex-grow: 1 !important; min-height: 0 !important; }',
+            '[class*="gui_flex-wrapper"] { width: 100% !important; height: 100% !important; }',
+            '[class*="gui_editor-wrapper"] { flex-basis: 0 !important; flex-grow: 1 !important; flex-shrink: 1 !important; min-width: 0 !important; }',
+            '[class*="gui_tab-list"] { width: 100% !important; }',
+            '[class*="blocks_blocks"] { min-width: 0 !important; }',
+            '[class*="gui_menu-bar-position"] { width: 100% !important; }',
+            '[class*="menu-bar_main-menu"] { flex-wrap: nowrap !important; }'
+          ].join('\n');
+
+          function applyCss(s, w, h) {
+            if (!styleEl) {
+              styleEl = document.createElement('style');
+              styleEl.id = 'tw-viewport-fallback';
+              document.head.appendChild(styleEl);
+            }
+            styleEl.textContent = CSS_RULES
+              .replace('__W__', String(w / s))
+              .replace('__H__', String(h / s))
+              .replace('__S__', String(s));
+          }
+          function removeCss() {
+            if (styleEl) { styleEl.textContent = ''; cssMode = false; }
+          }
+
+          function apply() {
+            var d = dims();
+            if (!d) return;
+            var s = clamp(Math.min(d[0] / DW, d[1] / DH));
+            var actual = actualScale();
+            // If the browser honored initial-scale, stay in native mode (no transform).
+            if (Math.abs(actual - s) < 0.05) {
+              removeCss();
+              if (lastScale !== s) setMeta(s);
+              lastScale = s;
+              return;
+            }
+            // Meta ignored (or clamped): force the browser to 1:1 and scale in CSS.
+            if (!cssMode || lastScale !== s) {
+              setMeta(1);
+              applyCss(s, d[0], d[1]);
+              cssMode = true;
+              lastScale = s;
+            }
+          }
 
           apply();
-          window.addEventListener('orientationchange', function () { setTimeout(apply, 150); });
+          function later(fn) { setTimeout(fn, 0); }
+          later(apply);
+          document.addEventListener('DOMContentLoaded', apply);
+          window.addEventListener('load', apply);
+          // React mounts the editor after load; re-check until the page wrapper exists.
+          var mo = new MutationObserver(function () {
+            if (document.querySelector('[class*="gui_page-wrapper"]')) apply();
+          });
+          mo.observe(document.documentElement, { childList: true, subtree: true });
+          setTimeout(function () { mo.disconnect(); }, 10000);
           window.addEventListener('resize', apply);
+          window.addEventListener('orientationchange', function () { setTimeout(apply, 150); });
         })();
         </script>'''
 
         meta = ('<meta name="viewport" content="width=device-width, initial-scale=' +
-                str(DEFAULT) + ', maximum-scale=' + str(DEFAULT) + ', user-scalable=0">')
+                str(DEFAULT) + ', maximum-scale=' + str(DEFAULT) + ', user-scalable=no">')
 
         count = 0
         changed = 0
@@ -283,10 +341,10 @@ jobs:
                 changed += 1
             count += 1
             assert len(re.findall(r'<meta\s+name=["\']viewport["\']', t2)) == 1, f'{p.name}: viewport meta not unique'
-            assert t2.count('id="tw-viewport-control"') == 1, f'{p.name}: auto script not unique'
-            print(f'  {p.name}: fallback {DEFAULT}, auto-fit on load')
+            assert t2.count('id="tw-viewport-control"') == 1, f'{p.name}: script not unique'
+            print(f'  {p.name}: auto-fit + CSS fallback')
         assert count > 0, 'no html files in build/'
-        print(f'Auto-fit native viewport scale present in {count} html files ({changed} rewritten)')
+        print(f'Auto-fit with CSS fallback present in {count} html files ({changed} rewritten)')
         PY
     - uses: actions/configure-pages@v4
     - uses: actions/upload-pages-artifact@v3
