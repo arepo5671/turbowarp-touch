@@ -456,6 +456,11 @@
       this.setupTranslations();
       this.installControlNameField();
       this.installProjectHooks();
+      // The toolbox can be rebuilt (and flyout.show called) synchronously
+      // right after an extension registers. Install the show hook now, not in
+      // the first animation frame, or that initial show slips through and the
+      // two create buttons never appear until some later refresh.
+      try { this.ensureFlyoutHook(); } catch (e) { /* ignore */ }
       var runtime = Scratch.vm && Scratch.vm.runtime;
       if (runtime && typeof runtime.on === 'function') {
         runtime.on('PROJECT_LOADED', function () { self.restoreFromStorage(); });
@@ -872,23 +877,54 @@
     // the operation blocks only when at least one variable exists. We mirror
     // that here by replacing our category's section of flyout.show()'s flat
     // xmlList every time the toolbox is rebuilt.
+    // Wrap Blockly's flyout prototype once, synchronously. TurboWarp can
+    // replace the flyout instance and immediately call show() on it in the
+    // same task (refreshBlocks -> toolbox update); an instance-level wrapper
+    // installed from a rAF loop always races that and loses intermittently.
+    // Hooking the prototype covers every present and future instance.
+    installFlyoutPrototypeHook () {
+      var B = window.Blockly;
+      if (!B) return false;
+      var proto = (B.VerticalFlyout && B.VerticalFlyout.prototype) ||
+        (B.Flyout && B.Flyout.prototype) || null;
+      if (!proto || typeof proto.show !== 'function') return false;
+      if (proto.show._vcWrapped) return true;
+      var origShow = proto.show;
+      var self = this;
+      var wrapped = function (xmlList) {
+        self._lastXmlList = xmlList ? xmlList.slice() : null;
+        self._flyoutDirty = true;
+        var result = origShow.call(this, self.addCreateButtons(xmlList, this));
+        // Blocks in a freshly populated flyout were just constructed; bring
+        // them onto the variable reporter's layout immediately.
+        try { self.fixExistingLabelBlocks(); } catch (e) { /* ignore */ }
+        return result;
+      };
+      wrapped._vcWrapped = true;
+      proto.show = wrapped;
+      return true;
+    }
+
     ensureFlyoutHook () {
+      // The prototype hook does not need a live flyout, so install it even if
+      // getFlyout() is not ready yet during extension registration.
+      var onPrototype = false;
+      try { onPrototype = this.installFlyoutPrototypeHook(); } catch (e) { /* ignore */ }
       var ws = workspace();
       var flyout = ws && ws.getFlyout && ws.getFlyout();
       if (!flyout) return;
       var fws = this.flyoutWorkspace();
       var self = this;
-      // Install the show wrapper FIRST and unconditionally. It is what
-      // injects the two create buttons; nothing else in this method is
-      // allowed to prevent it from being installed.
-      if (!flyout._vcShowWrapped && typeof flyout.show === 'function') {
+      // Fallback for builds where the flyout defines show() as an own
+      // property, or Blockly's flyout prototype is unavailable. Nothing else
+      // in this method may prevent the create buttons.
+      if (!flyout._vcShowWrapped && typeof flyout.show === 'function' &&
+          (!onPrototype || Object.prototype.hasOwnProperty.call(flyout, 'show'))) {
         var origShow = flyout.show;
         flyout.show = function (xmlList) {
           self._lastXmlList = xmlList ? xmlList.slice() : null;
           self._flyoutDirty = true;
           var result = origShow.call(this, self.addCreateButtons(xmlList, this));
-          // Blocks in a freshly populated flyout were just constructed; bring
-          // them onto the variable reporter's layout immediately.
           try { self.fixExistingLabelBlocks(); } catch (e) { /* ignore */ }
           return result;
         };
