@@ -549,16 +549,17 @@ export default function (api) {
     var s = document.createElement('style');
     s.id = 'tw-touch-keys-style';
     s.textContent =
-      '#' + KEYBAR_ID + '{position:absolute;left:63%;right:0;top:0;bottom:0;' +
-      'display:flex;gap:3px;padding:3px;box-sizing:border-box;z-index:5;' +
+      '#' + KEYBAR_ID + '{position:absolute;left:63%;right:0;top:0;height:104px;' +
+      'display:flex;gap:3px;padding:0;box-sizing:border-box;z-index:5;' +
       'touch-action:manipulation}' +
       '#' + KEYBAR_ID + ' .tw-mods{flex:0 0 27%;display:flex;flex-direction:column;gap:3px}' +
       '#' + KEYBAR_ID + ' .tw-arrows{flex:1;display:grid;' +
-      'grid-template-columns:repeat(3,1fr);grid-template-rows:repeat(2,1fr);gap:3px}' +
+      'grid-template-columns:repeat(3,1fr);grid-template-rows:48px 48px;' +
+      'column-gap:3px;row-gap:8px}' +
       '#' + KEYBAR_ID + ' button{appearance:none;box-sizing:border-box;padding:0;margin:0;' +
       'display:flex;align-items:center;justify-content:center;' +
       'font:600 24px/1 Arial,Helvetica,sans-serif;' +
-      'background:#fff;color:#ff4c4c;border:1px solid #ff4c4c;border-radius:4px;' +
+      'background:#fff;color:#ff4c4c;border:1px solid rgba(0,0,0,.15);border-radius:4px;' +
       'cursor:pointer;user-select:none;touch-action:manipulation;' +
       '-webkit-tap-highlight-color:transparent}' +
       '#' + KEYBAR_ID + ' button:active{background:rgba(255,77,77,.15)}' +
@@ -607,14 +608,44 @@ export default function (api) {
     if (!bar || !top) return;
     var tr = top.getBoundingClientRect();
     if (!tr.width) return;
+    // Enumerate every control-sized element, not just [title] / button_button_
+    // spans: in the collapsed toolbar layout the "More" dropdown is a
+    // dropdown_dropdown_* div with no title at all. Full-width row containers
+    // are excluded by the width cap.
     var right = 0;
-    var els = top.querySelectorAll('[title], span[class*="button_button_"]');
+    var els = top.querySelectorAll('*');
     for (var i = 0; i < els.length; i++) {
       if (bar.contains(els[i])) continue;
       var q = els[i].getBoundingClientRect();
-      if (q.width > 4 && q.height > 4) right = Math.max(right, q.right - tr.left);
+      if (q.width > 4 && q.height > 4 && q.width < tr.width * 0.7) {
+        right = Math.max(right, q.right - tr.left);
+      }
     }
     bar.style.left = Math.max(0, Math.min(tr.width - 40, right + 4)) + 'px';
+
+    // Line the two arrow rows up with the two real toolbar rows: same top,
+    // same row heights and the same gap. Keeps the keybar from looking taller
+    // or offset from the native controls beside it.
+    var rows = [];
+    var rowEls = top.querySelectorAll('[class*="paint-editor_row_"]');
+    for (var j = 0; j < rowEls.length; j++) {
+      var rq = rowEls[j].getBoundingClientRect();
+      if (rq.height > 10 && rq.height < tr.height) {
+        rows.push({top: rq.top - tr.top, height: rq.height});
+      }
+    }
+    rows.sort(function (a, b) { return a.top - b.top; });
+    if (rows.length >= 2 && rows[1].top > rows[0].top) {
+      var r0 = rows[0], r1 = rows[1];
+      var gap = r1.top - (r0.top + r0.height);
+      bar.style.top = r0.top + 'px';
+      bar.style.height = (r1.top + r1.height - r0.top) + 'px';
+      var arrows = bar.querySelector('.tw-arrows');
+      if (arrows) {
+        arrows.style.gridTemplateRows = r0.height + 'px ' + r1.height + 'px';
+        arrows.style.rowGap = Math.max(0, gap) + 'px';
+      }
+    }
   }
 
   function ensureKeybar () {
@@ -643,7 +674,17 @@ export default function (api) {
   function startKeybarObserver () {
     var target = document.body || document.documentElement;
     if (target && typeof MutationObserver === 'function') {
-      var keybarObserver = new MutationObserver(ensureKeybar);
+      var pendingLayout = false;
+      var keybarObserver = new MutationObserver(function () {
+        ensureKeybar();
+        if (!pendingLayout) {
+          pendingLayout = true;
+          (window.requestAnimationFrame || function (f) { setTimeout(f, 16); })(function () {
+            pendingLayout = false;
+            positionKeybar();
+          });
+        }
+      });
       keybarObserver.observe(target, {childList: true, subtree: true});
     }
     ensureKeybar();
