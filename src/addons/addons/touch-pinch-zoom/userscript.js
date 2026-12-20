@@ -316,6 +316,7 @@ export default function (api) {
       return;
     }
     if (e.touches.length === 1) {
+      if (inPaintEditor(e.target)) pressModsDown();
       firstTouch = {clientX: e.touches[0].clientX, clientY: e.touches[0].clientY};
       if (GUARD_PAINT_START && isPaintCanvas(e.target) && e.cancelable &&
           typeof Event === 'function') {
@@ -388,11 +389,15 @@ export default function (api) {
 
   function onEnd (e) {
     if (e.__twSynthetic) return;
+    // A tap replays synthetic touch events in commitTap(); keep the locked
+    // modifiers down until that replay has reached paper.js.
+    if (!pendingStart && (!e.touches || e.touches.length === 0)) pressModsUp();
 
     // Decision = tap: commit the single dot now
     if (pendingStart) {
       commitTap();
       stopEvent(e);                           // block native touchend and synthetic mouse events
+      pressModsUp();
       return;
     }
 
@@ -440,5 +445,148 @@ export default function (api) {
   else document.addEventListener('DOMContentLoaded', function () {
     (document.head || document.documentElement).appendChild(style);
   }, {once: true});
+
+  // ---------- Seven on-screen keys: three latching modifiers + four arrows ----------
+  // A locked modifier is NOT held globally: a permanently-down Shift would turn
+  // every canvas tap into multi-select and break drawing. Instead the locked
+  // keys are pressed just before the first finger touches the paint editor and
+  // released when the last finger lifts. paper.js derives ToolEvent.modifiers
+  // from document keydown/keyup, so one real drag sees the modifier as held:
+  // square/circle, 45-degree snap, center scaling, skew, clone and
+  // add-to-selection all behave exactly like a physical keyboard.
+  var KEYBAR_ID = 'tw-touch-keys';
+  var MOD_KEYS = {shift: 'Shift', ctrl: 'Control', alt: 'Alt'};
+  var locked = {shift: false, ctrl: false, alt: false};
+  var held = [];
+
+  function fireKey (type, key, opts) {
+    var init = {bubbles: true, cancelable: true, key: key};
+    if (opts) for (var k in opts) {
+      if (Object.prototype.hasOwnProperty.call(opts, k)) init[k] = opts[k];
+    }
+    var ev = new KeyboardEvent(type, init);
+    document.dispatchEvent(ev);
+    return ev;
+  }
+
+  function lockedKeys () {
+    var out = [];
+    for (var k in locked) {
+      if (locked[k] && Object.prototype.hasOwnProperty.call(MOD_KEYS, k)) out.push(MOD_KEYS[k]);
+    }
+    return out;
+  }
+
+  function pressModsDown () {
+    if (held.length) return;
+    held = lockedKeys();
+    for (var i = 0; i < held.length; i++) fireKey('keydown', held[i]);
+  }
+
+  function pressModsUp () {
+    if (!held.length) return;
+    for (var i = 0; i < held.length; i++) fireKey('keyup', held[i]);
+    held = [];
+  }
+
+  function isKeybarTarget (el) {
+    return !!(el && typeof el.closest === 'function' && el.closest('#' + KEYBAR_ID));
+  }
+
+  function inPaintEditor (el) {
+    if (isKeybarTarget(el)) return false;
+    if (!el || typeof el.closest !== 'function') return false;
+    return !!(el.closest('[class*="paint-editor"]') || el.closest('[class*="scrollable-canvas"]'));
+  }
+
+  function modOpts () {
+    return {shiftKey: locked.shift, ctrlKey: locked.ctrl, altKey: locked.alt};
+  }
+
+  // Arrow buttons: briefly hold every locked modifier too, so Shift+arrow is
+  // the 15x nudge and Ctrl+arrow keeps its normal editor meaning.
+  function pressArrow (key) {
+    var keys = lockedKeys();
+    var opts = modOpts();
+    for (var i = 0; i < keys.length; i++) fireKey('keydown', keys[i]);
+    fireKey('keydown', key, opts);
+    fireKey('keyup', key, opts);
+    for (i = 0; i < keys.length; i++) fireKey('keyup', keys[i]);
+  }
+
+  var KEYS = [
+    {label: '←', title: '向左微移', act: function () { pressArrow('ArrowLeft'); }},
+    {label: '↑', title: '向上微移', act: function () { pressArrow('ArrowUp'); }},
+    {label: '↓', title: '向下微移', act: function () { pressArrow('ArrowDown'); }},
+    {label: '→', title: '向右微移', act: function () { pressArrow('ArrowRight'); }},
+    {label: 'Shift', mod: 'shift', title: '按住 Shift：正方形/正圆、45°、多选、大步微移'},
+    {label: 'Ctrl', mod: 'ctrl', title: '按住 Ctrl：边中点斜切、Ctrl+滚轮缩放'},
+    {label: 'Alt', mod: 'alt', title: '按住 Alt：中心缩放/绘制、拖动克隆'}
+  ];
+
+  function addKeybarStyle () {
+    if (document.getElementById('tw-touch-keys-style')) return;
+    var s = document.createElement('style');
+    s.id = 'tw-touch-keys-style';
+    s.textContent =
+      '#' + KEYBAR_ID + '{position:absolute;left:63%;right:0;top:0;bottom:0;' +
+      'display:flex;flex-wrap:wrap;align-content:center;gap:2px;padding:2px;' +
+      'box-sizing:border-box;z-index:5;touch-action:manipulation}' +
+      '#' + KEYBAR_ID + ' button{flex:0 0 calc(25% - 2px);height:calc(50% - 2px);' +
+      'font-size:26px;line-height:1;font-family:Arial,Helvetica,sans-serif;' +
+      'border:1px solid rgba(0,0,0,.18);border-radius:4px;padding:0;margin:0;' +
+      'background:rgba(255,255,255,.9);color:#333;cursor:pointer;' +
+      'touch-action:manipulation;-webkit-tap-highlight-color:transparent}' +
+      '#' + KEYBAR_ID + ' button.mod{font-size:17px;font-weight:600}' +
+      '#' + KEYBAR_ID + ' button.on{background:#855cd6;color:#fff;border-color:#855cd6}';
+    (document.head || document.documentElement).appendChild(s);
+  }
+
+  function ensureKeybar () {
+    var top = document.querySelector('[class*="paint-editor_editor-container-top"]');
+    if (!top) return;                         // costume tab not mounted
+    if (document.getElementById(KEYBAR_ID)) return;
+    addKeybarStyle();
+    if (window.getComputedStyle && getComputedStyle(top).position === 'static') {
+      top.style.position = 'relative';
+    }
+    var bar = document.createElement('div');
+    bar.id = KEYBAR_ID;
+    KEYS.forEach(function (k) {
+      var b = document.createElement('button');
+      b.type = 'button';
+      b.title = k.title;
+      b.setAttribute('tabindex', '-1');
+      b.textContent = k.label;
+      if (k.mod) b.className = 'mod';
+      ['mousedown', 'touchstart', 'pointerdown'].forEach(function (t) {
+        b.addEventListener(t, function (e) { e.stopPropagation(); });
+      });
+      b.addEventListener('click', function (e) {
+        e.preventDefault();
+        e.stopPropagation();
+        if (k.mod) {
+          locked[k.mod] = !locked[k.mod];
+          b.classList.toggle('on', locked[k.mod]);
+        } else {
+          k.act();
+        }
+        if (b.blur) b.blur();
+      });
+      bar.appendChild(b);
+    });
+    top.appendChild(bar);
+  }
+
+  function startKeybarObserver () {
+    var target = document.body || document.documentElement;
+    if (target && typeof MutationObserver === 'function') {
+      var keybarObserver = new MutationObserver(ensureKeybar);
+      keybarObserver.observe(target, {childList: true, subtree: true});
+    }
+    ensureKeybar();
+  }
+  if (document.body || document.documentElement) startKeybarObserver();
+  else document.addEventListener('DOMContentLoaded', startKeybarObserver, {once: true});
 
 };
