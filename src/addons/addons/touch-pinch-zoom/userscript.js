@@ -435,8 +435,8 @@ export default function (api) {
     document.addEventListener(type, blockSinglePointer, true);
   });
 
-  window.addEventListener('resize', updateHitTolerance);
-  window.addEventListener('orientationchange', updateHitTolerance);
+  window.addEventListener('resize', function () { updateHitTolerance(); positionKeybar(); });
+  window.addEventListener('orientationchange', function () { updateHitTolerance(); positionKeybar(); });
   updateHitTolerance();
 
   var style = document.createElement('style');
@@ -515,14 +515,34 @@ export default function (api) {
   }
 
   var KEYS = [
-    {label: '←', title: '向左微移', act: function () { pressArrow('ArrowLeft'); }},
-    {label: '↑', title: '向上微移', act: function () { pressArrow('ArrowUp'); }},
-    {label: '↓', title: '向下微移', act: function () { pressArrow('ArrowDown'); }},
-    {label: '→', title: '向右微移', act: function () { pressArrow('ArrowRight'); }},
     {label: 'Shift', mod: 'shift', title: '按住 Shift：正方形/正圆、45°、多选、大步微移'},
     {label: 'Ctrl', mod: 'ctrl', title: '按住 Ctrl：边中点斜切、Ctrl+滚轮缩放'},
     {label: 'Alt', mod: 'alt', title: '按住 Alt：中心缩放/绘制、拖动克隆'}
   ];
+  // Standard keyboard arrow layout: up in the middle of the top row,
+  // left/down/right across the bottom row.
+  var ARROWS = [
+    {label: '↑', key: 'ArrowUp', col: 2, row: 1, title: '向上微移'},
+    {label: '←', key: 'ArrowLeft', col: 1, row: 2, title: '向左微移'},
+    {label: '↓', key: 'ArrowDown', col: 2, row: 2, title: '向下微移'},
+    {label: '→', key: 'ArrowRight', col: 3, row: 2, title: '向右微移'}
+  ];
+
+  // Reuse scratch-gui's own button component classes (CSS-module hashed names
+  // are read from the live DOM, so they survive webpack rebuilds). The
+  // TurboWarp red/white palette below only overrides what needs recoloring.
+  var nativeBtnClass = '', nativeHiClass = '';
+  function findNativeClasses () {
+    if (nativeBtnClass) return;
+    var els = document.querySelectorAll('[class*="button_button_"]');
+    for (var j = 0; j < els.length; j++) {
+      var cs = String(els[j].className || '').split(/\s+/);
+      for (var i = 0; i < cs.length; i++) {
+        if (!nativeBtnClass && /^button_button_/.test(cs[i])) nativeBtnClass = cs[i];
+        if (!nativeHiClass && /^button_highlighted_/.test(cs[i])) nativeHiClass = cs[i];
+      }
+    }
+  }
 
   function addKeybarStyle () {
     if (document.getElementById('tw-touch-keys-style')) return;
@@ -530,52 +550,94 @@ export default function (api) {
     s.id = 'tw-touch-keys-style';
     s.textContent =
       '#' + KEYBAR_ID + '{position:absolute;left:63%;right:0;top:0;bottom:0;' +
-      'display:flex;flex-wrap:wrap;align-content:center;gap:2px;padding:2px;' +
-      'box-sizing:border-box;z-index:5;touch-action:manipulation}' +
-      '#' + KEYBAR_ID + ' button{flex:0 0 calc(25% - 2px);height:calc(50% - 2px);' +
-      'font-size:26px;line-height:1;font-family:Arial,Helvetica,sans-serif;' +
-      'border:1px solid rgba(0,0,0,.18);border-radius:4px;padding:0;margin:0;' +
-      'background:rgba(255,255,255,.9);color:#333;cursor:pointer;' +
-      'touch-action:manipulation;-webkit-tap-highlight-color:transparent}' +
-      '#' + KEYBAR_ID + ' button.mod{font-size:17px;font-weight:600}' +
-      '#' + KEYBAR_ID + ' button.on{background:#855cd6;color:#fff;border-color:#855cd6}';
+      'display:flex;gap:3px;padding:3px;box-sizing:border-box;z-index:5;' +
+      'touch-action:manipulation}' +
+      '#' + KEYBAR_ID + ' .tw-mods{flex:0 0 27%;display:flex;flex-direction:column;gap:3px}' +
+      '#' + KEYBAR_ID + ' .tw-arrows{flex:1;display:grid;' +
+      'grid-template-columns:repeat(3,1fr);grid-template-rows:repeat(2,1fr);gap:3px}' +
+      '#' + KEYBAR_ID + ' button{appearance:none;box-sizing:border-box;padding:0;margin:0;' +
+      'display:flex;align-items:center;justify-content:center;' +
+      'font:600 24px/1 Arial,Helvetica,sans-serif;' +
+      'background:#fff;color:#ff4c4c;border:1px solid #ff4c4c;border-radius:4px;' +
+      'cursor:pointer;user-select:none;touch-action:manipulation;' +
+      '-webkit-tap-highlight-color:transparent}' +
+      '#' + KEYBAR_ID + ' button:active{background:rgba(255,77,77,.15)}' +
+      '#' + KEYBAR_ID + ' button.on{background:#ff4c4c;color:#fff;border-color:#ff4c4c}' +
+      '#' + KEYBAR_ID + ' button.on:active{background:#b74e4e}' +
+      '#' + KEYBAR_ID + ' .tw-mods button{flex:1 1 0;min-height:0;' +
+      'font-size:16px;font-weight:600}';
     (document.head || document.documentElement).appendChild(s);
+  }
+
+  function makeButton (k, isArrow) {
+    var b = document.createElement('button');
+    b.type = 'button';
+    b.title = k.title;
+    b.setAttribute('tabindex', '-1');
+    b.textContent = k.label;
+    b.className = nativeBtnClass || '';
+    if (isArrow) {
+      b.style.gridColumn = String(k.col);
+      b.style.gridRow = String(k.row);
+    }
+    ['mousedown', 'touchstart', 'pointerdown'].forEach(function (t) {
+      b.addEventListener(t, function (e) { e.stopPropagation(); });
+    });
+    b.addEventListener('click', function (e) {
+      e.preventDefault();
+      e.stopPropagation();
+      if (k.mod) {
+        locked[k.mod] = !locked[k.mod];
+        b.classList.toggle('on', locked[k.mod]);
+        if (nativeHiClass) b.classList.toggle(nativeHiClass, locked[k.mod]);
+      } else {
+        pressArrow(k.key);
+      }
+      if (b.blur) b.blur();
+    });
+    return b;
+  }
+
+  // The toolbar switches between several responsive layouts as the fitted
+  // viewport changes, so a fixed percentage would cover the native buttons.
+  // Park the bar immediately to the right of the last real toolbar control.
+  function positionKeybar () {
+    var bar = document.getElementById(KEYBAR_ID);
+    var top = document.querySelector('[class*="paint-editor_editor-container-top"]');
+    if (!bar || !top) return;
+    var tr = top.getBoundingClientRect();
+    if (!tr.width) return;
+    var right = 0;
+    var els = top.querySelectorAll('[title], span[class*="button_button_"]');
+    for (var i = 0; i < els.length; i++) {
+      if (bar.contains(els[i])) continue;
+      var q = els[i].getBoundingClientRect();
+      if (q.width > 4 && q.height > 4) right = Math.max(right, q.right - tr.left);
+    }
+    bar.style.left = Math.max(0, Math.min(tr.width - 40, right + 4)) + 'px';
   }
 
   function ensureKeybar () {
     var top = document.querySelector('[class*="paint-editor_editor-container-top"]');
     if (!top) return;                         // costume tab not mounted
     if (document.getElementById(KEYBAR_ID)) return;
+    findNativeClasses();
     addKeybarStyle();
     if (window.getComputedStyle && getComputedStyle(top).position === 'static') {
       top.style.position = 'relative';
     }
     var bar = document.createElement('div');
     bar.id = KEYBAR_ID;
-    KEYS.forEach(function (k) {
-      var b = document.createElement('button');
-      b.type = 'button';
-      b.title = k.title;
-      b.setAttribute('tabindex', '-1');
-      b.textContent = k.label;
-      if (k.mod) b.className = 'mod';
-      ['mousedown', 'touchstart', 'pointerdown'].forEach(function (t) {
-        b.addEventListener(t, function (e) { e.stopPropagation(); });
-      });
-      b.addEventListener('click', function (e) {
-        e.preventDefault();
-        e.stopPropagation();
-        if (k.mod) {
-          locked[k.mod] = !locked[k.mod];
-          b.classList.toggle('on', locked[k.mod]);
-        } else {
-          k.act();
-        }
-        if (b.blur) b.blur();
-      });
-      bar.appendChild(b);
-    });
+    var mods = document.createElement('div');
+    mods.className = 'tw-mods';
+    var arrows = document.createElement('div');
+    arrows.className = 'tw-arrows';
+    KEYS.forEach(function (k) { mods.appendChild(makeButton(k, false)); });
+    ARROWS.forEach(function (k) { arrows.appendChild(makeButton(k, true)); });
+    bar.appendChild(mods);
+    bar.appendChild(arrows);
     top.appendChild(bar);
+    positionKeybar();
   }
 
   function startKeybarObserver () {
