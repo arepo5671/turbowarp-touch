@@ -196,16 +196,18 @@ export default function (api) {
     var dx = -PAN_GAIN * pendingPanX;
     var dy = -PAN_GAIN * pendingPanY;
     if (Math.abs(dx) < MIN_DELTA_PX && Math.abs(dy) < MIN_DELTA_PX) return false;
+    var target = pickTarget(x, y);
+    var inBlocks = target && typeof target.closest === 'function' &&
+      target.closest('.blocklySvg, .injectionDiv, .blocklyWorkspace');
+    // The costume editor's handleWheel pans on a plain wheel (it divides the
+    // deltas by view.zoom itself), so the same negative deltas work for both
+    // the blocks workspace and the paint canvas: content follows the fingers.
+    var inPaint = isPaintCanvas(target);
+    if (!inBlocks && !inPaint) return false;
     pendingPanX = 0; pendingPanY = 0;
     var ev = makeWheel(x, y, sx, sy, dy, false, dx);
-    var target = pickTarget(x, y);
-    // Only the blocks workspace gets pan wheels. The paint editor has its own
-    // (different) wheel pan semantics, so leave that area to pinch zoom only.
-    if (target && typeof target.closest === 'function' &&
-        target.closest('.blocklySvg, .injectionDiv, .blocklyWorkspace')) {
-      target.dispatchEvent(ev);
-    }
-    if (!ev.defaultPrevented) {
+    target.dispatchEvent(ev);
+    if (inBlocks && !ev.defaultPrevented) {
       var bg = workspaceBg();
       if (bg && bg !== target) {
         var rect = bg.getBoundingClientRect ? bg.getBoundingClientRect() : null;
