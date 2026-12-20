@@ -324,14 +324,21 @@
     C.prototype.setValue = function (slot) {
       var value = String(slot == null ? '' : slot);
       if (value === this.value_) return;
-      var E = B.Events;
-      if (this.sourceBlock_ && E && E.isEnabled && E.isEnabled() &&
-          (E.BlockChange || E.Change)) {
-        var Change = E.BlockChange || E.Change;
-        E.fire(new Change(this.sourceBlock_, 'field', this.name, this.value_, value));
-      }
+      // A failed change event must never abort the rename: the field's value
+      // and its visible text are the single source of truth for this block.
+      try {
+        var E = B.Events;
+        if (this.sourceBlock_ && E && E.isEnabled && E.isEnabled() &&
+            (E.BlockChange || E.Change)) {
+          var Change = E.BlockChange || E.Change;
+          E.fire(new Change(this.sourceBlock_, 'field', this.name, this.value_, value));
+        }
+      } catch (e) { /* keep the rename going */ }
       this.value_ = value;
-      this.setText(slotName(value));
+      try { this.setText(slotName(value)); } catch (e) {
+        this.text_ = slotName(value);
+        if (this.textElement_) this.textElement_.textContent = slotName(value);
+      }
     };
     // Serialize as a plain <field name="CONTROL">slot</field>, like any other
     // extension field, instead of looking up a Blockly variable model.
@@ -2140,19 +2147,46 @@
       }
     }
 
+    // Set the CONTROL field on one block and verify it took. A dropdown may
+    // reject a value that is not in its cached option list, and a change event
+    // may throw; in both cases fall back to writing the field's value/text
+    // directly so a rename never leaves a stale name on the workspace.
+    applySlotToBlock (b, newSlot) {
+      if (!b || b.disposed) return false;
+      var f = b.getField && b.getField('CONTROL');
+      if (!f) return false;
+      try { if (f.setValue) f.setValue(newSlot); } catch (e) { /* verify below */ }
+      if (String(f.getValue ? f.getValue() : f.value_) === newSlot) {
+        if (f.text_ !== slotName(newSlot) && f.setText) {
+          try { f.setText(slotName(newSlot)); } catch (e) { /* ignore */ }
+        }
+        return true;
+      }
+      // FieldDropdown.doClassValidation_ can reject a value absent from its
+      // options cache. Update the field directly; the menu is dynamic, so its
+      // next open picks up the new name from the control list.
+      try {
+        f.value_ = newSlot;
+        if (f.setText) f.setText(slotName(newSlot));
+        else f.text_ = slotName(newSlot);
+        if (f.textElement_) f.textElement_.textContent = slotName(newSlot);
+        if (typeof f.render_ === 'function') f.render_();
+        return true;
+      } catch (e) { return false; }
+    }
+
     renameControlBlocks (oldSlot, newSlot) {
       var uses = this.blocksReferencing(oldSlot);
+      if (!uses.length) return;
       var B = window.Blockly;
       var E = B && B.Events;
-      try { if (E && E.setGroup) E.setGroup(true); } catch (e) { /* ignore */ }
+      var existingGroup = false;
+      try { existingGroup = !!(E && E.getGroup && E.getGroup()); } catch (e) { /* ignore */ }
+      try { if (!existingGroup && E && E.setGroup) E.setGroup(true); } catch (e) { /* ignore */ }
       try {
-        for (var i = 0; i < uses.length; i++) {
-          var b = uses[i];
-          if (b.disposed) continue;
-          try { b.setFieldValue(newSlot, 'CONTROL'); } catch (e) { /* ignore */ }
-        }
+        for (var i = 0; i < uses.length; i++) this.applySlotToBlock(uses[i], newSlot);
       } finally {
-        try { if (E && E.setGroup) E.setGroup(false); } catch (e) { /* ignore */ }
+        try { if (!existingGroup && E && E.setGroup) E.setGroup(false); } catch (e) { /* ignore */ }
       }
     }
 
@@ -2220,8 +2254,17 @@
       }
       // The dropdown stores the slot key, so references in the workspace
       // must follow a rename just like Scratch's field_variable by ID.
-      this.renameControlBlocks(oldSlot, newSlot);
+      // Refresh the dynamic menus first so their option cache contains the
+      // new slot, then update every block; the next frame is a safety pass
+      // for any menu that was rebuilt after this task.
       this.refreshToolbox();
+      this.renameControlBlocks(oldSlot, newSlot);
+      var self = this;
+      try {
+        requestAnimationFrame(function () {
+          try { self.renameControlBlocks(oldSlot, newSlot); } catch (e) { /* ignore */ }
+        });
+      } catch (e) { /* ignore */ }
     }
 
     // Like Scratch's "New Variable": a duplicate name in the same kind is
