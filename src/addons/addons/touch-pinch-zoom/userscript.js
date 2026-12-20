@@ -4,6 +4,7 @@ export default function (api) {
   'use strict';
   var GAIN = 2.0;                 // pinch sensitivity; edit this line to tune
   var PAN_GAIN = 1.0;             // two-finger pan sensitivity; edit this line to tune
+  var HANDLE_HIT_SCREEN_PX = 22;  // selection-handle hit radius, in screen px
   var BLOCK_SINGLE_POINTER = true;
   var CANCEL_PENDING_STROKE = true;
   var GUARD_PAINT_START = true;   // costume-canvas state machine, always on
@@ -20,6 +21,7 @@ export default function (api) {
   var pendingDist = 0;
   var lastCenter = null;         // midpoint of the two fingers, for panning
   var pendingPanX = 0, pendingPanY = 0;
+  var hitToleranceValue = 2;    // live value read by the patched TOLERANCE getters
   var lastDispatch = 0;
   var suppressUntil = 0;
   var firstTouch = null;
@@ -48,6 +50,40 @@ export default function (api) {
 
   function isPaintCanvas (el) {
     return !!(el && typeof el.closest === 'function' && el.closest(PAINT_CANVAS_SELECTOR));
+  }
+
+  function fitScale () {
+    var m = document.querySelector('meta[name="viewport"]');
+    var c = (m && m.getAttribute('content')) || '';
+    var mm = /initial-scale=([\d.]+)/.exec(c);
+    var s = mm ? parseFloat(mm[1]) : 1;
+    return (isFinite(s) && s > 0) ? s : 1;
+  }
+
+  // scratch-paint hit-tests the selection / rotation handles with
+  // `tolerance: Tool.TOLERANCE / paper.view.zoom` and TOLERANCE is 2. Both that
+  // tolerance and the handle radius are in project units, so on screen the
+  // effective radius is `(TOLERANCE + 4) * viewportScale` -- only a few physical
+  // pixels once the editor is fitted to a phone, far below a fingertip.
+  // Keep that radius constant in *screen* px by redefining the tool classes'
+  // static TOLERANCE getter. Runtime-only, no third-party source is modified.
+  function updateHitTolerance () {
+    hitToleranceValue = Math.max(2, HANDLE_HIT_SCREEN_PX / fitScale() - 4);
+    var p = window.paper;
+    if (!p || !p.tools) return;
+    for (var i = 0; i < p.tools.length; i++) {
+      var ctor = p.tools[i] && p.tools[i].constructor;
+      if (!ctor || ctor.__twHitTolerancePatched) continue;
+      var d = Object.getOwnPropertyDescriptor(ctor, 'TOLERANCE');
+      if (!d || typeof d.get !== 'function') continue;
+      try {
+        Object.defineProperty(ctor, 'TOLERANCE', {
+          configurable: true,
+          get: function () { return hitToleranceValue; }
+        });
+        ctor.__twHitTolerancePatched = true;
+      } catch (err) { /* a frozen tool class just keeps its own tolerance */ }
+    }
   }
 
   function cloneTouches (list) {
@@ -271,6 +307,7 @@ export default function (api) {
 
   document.addEventListener('touchstart', function (e) {
     if (e.__twSynthetic) return;
+    updateHitTolerance();
 
     if (draining) { stopEvent(e); return; }   // no new finger may leak through
     if (e.touches.length >= 3) {
@@ -392,6 +429,10 @@ export default function (api) {
     'pointerdown', 'pointermove', 'pointerup', 'pointercancel'].forEach(function (type) {
     document.addEventListener(type, blockSinglePointer, true);
   });
+
+  window.addEventListener('resize', updateHitTolerance);
+  window.addEventListener('orientationchange', updateHitTolerance);
+  updateHitTolerance();
 
   var style = document.createElement('style');
   style.textContent = PAINT_CANVAS_SELECTOR + ' { touch-action: none; }';

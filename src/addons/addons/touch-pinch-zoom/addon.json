@@ -1,6 +1,6 @@
 {
   "editorOnly": true,
-  "name": "Touch Pinch Zoom",
+  "name": "Touch Optimization",
   "userscripts": [
     {
       "url": "userscript.js"
