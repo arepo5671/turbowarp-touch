@@ -60,8 +60,8 @@ jobs:
         # zh-cn.json and zh-tw.json, so adding the keys is enough; `en` falls back to
         # the manifest. Chinese strings live here in the workflow, never in addon.json.
         TRANSLATIONS = {
-            'zh-cn': {'touch-pinch-zoom/@name': '双指缩放'},
-            'zh-tw': {'touch-pinch-zoom/@name': '雙指縮放'}
+            'zh-cn': {'touch-pinch-zoom/@name': '触控优化'},
+            'zh-tw': {'touch-pinch-zoom/@name': '觸控優化'}
         }
         p = root / 'src/addons/generated/l10n-settings-entries.js'
         entries = p.read_text() if p.exists() else ''
