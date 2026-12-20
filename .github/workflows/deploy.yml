@@ -238,10 +238,13 @@ jobs:
               m.name = 'viewport';
               document.head.insertBefore(m, document.head.firstChild);
             }
-            // Only the initial scale. No user-scalable / maximum-scale lock: the
-            // editor and costume areas are non-zoomable by design, and the
-            // pinch-zoom addon no longer rewrites this meta either.
-            m.setAttribute('content', 'width=device-width, initial-scale=' + s);
+            // Cap the scale at the fitted value. Android / HarmonyOS WebView does a
+            // native "focus zoom" on <input> with font-size < 16px (sprite and
+            // costume name inputs are 10px), which zooms the whole page back toward
+            // 1.0. The cap is s, never 1, so the auto-fit stays intact; the pinch
+            // addon owns its own source and does not rewrite this meta.
+            m.setAttribute('content', 'width=device-width, initial-scale=' + s +
+              ', maximum-scale=' + s + ', user-scalable=no');
           }
           apply();
           window.addEventListener('load', apply);
@@ -250,7 +253,7 @@ jobs:
         </script>'''
 
         meta = ('<meta name="viewport" content="width=device-width, initial-scale=' +
-                str(DEFAULT) + '">')
+                str(DEFAULT) + ', maximum-scale=' + str(DEFAULT) + ', user-scalable=no">')
 
         count = 0
         changed = 0
