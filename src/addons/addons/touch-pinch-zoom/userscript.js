@@ -12,7 +12,6 @@ export default function (api) {
   var MIN_DELTA_PX = 1;           // ignore jitter below this distance
   var MIN_INTERVAL_MS = 16;       // throttle to ~one frame to avoid Blockly reflow
   var CLICK_SUPPRESS_MS = 300;    // suppress synthetic mouse events after the gesture
-  var DISABLE_NATIVE_PINCH = true;// disable native pinch-zoom so it does not stack
 
   var active = false;             // a two-finger gesture is in progress
   var lastDist = 0;
@@ -29,21 +28,6 @@ export default function (api) {
   // All remaining single-finger touch events are blocked in the capture phase.
   var draining = false;
 
-  if (DISABLE_NATIVE_PINCH) {
-    var applyViewport = function () {
-      var vp = document.querySelector('meta[name="viewport"]');
-      if (!vp) return false;
-      var c = vp.getAttribute('content') || '';
-      if (/user-scalable\s*=\s*no/.test(c)) return true;
-      c = c.replace(/,?\s*maximum-scale=[^,]*/g, '')
-           .replace(/,?\s*user-scalable=[^,]*/g, '');
-      vp.setAttribute('content', c + ', maximum-scale=1, user-scalable=no');
-      return true;
-    };
-    if (!applyViewport()) {
-      document.addEventListener('DOMContentLoaded', applyViewport, {once: true});
-    }
-  }
 
   function dist (a, b) {
     var dx = a.clientX - b.clientX;
