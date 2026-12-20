@@ -1,7 +1,9 @@
-/* TurboWarp addon userscript: two-finger pinch zoom. `api` is the addon public API. */
+/* TurboWarp addon userscript: two-finger pinch zoom AND two-finger canvas pan.
+   `api` is the addon public API. */
 export default function (api) {
   'use strict';
   var GAIN = 2.0;                 // pinch sensitivity; edit this line to tune
+  var PAN_GAIN = 1.0;             // two-finger pan sensitivity; edit this line to tune
   var BLOCK_SINGLE_POINTER = true;
   var CANCEL_PENDING_STROKE = true;
   var GUARD_PAINT_START = true;   // costume-canvas state machine, always on
@@ -16,6 +18,8 @@ export default function (api) {
   var active = false;             // a two-finger gesture is in progress
   var lastDist = 0;
   var pendingDist = 0;
+  var lastCenter = null;         // midpoint of the two fingers, for panning
+  var pendingPanX = 0, pendingPanY = 0;
   var lastDispatch = 0;
   var suppressUntil = 0;
   var firstTouch = null;
@@ -33,6 +37,13 @@ export default function (api) {
     var dx = a.clientX - b.clientX;
     var dy = a.clientY - b.clientY;
     return Math.sqrt(dx * dx + dy * dy);
+  }
+
+  function center (a, b) {
+    return {
+      x: (a.clientX + b.clientX) / 2, y: (a.clientY + b.clientY) / 2,
+      sx: (a.screenX + b.screenX) / 2, sy: (a.screenY + b.screenY) / 2
+    };
   }
 
   function isPaintCanvas (el) {
@@ -111,14 +122,14 @@ export default function (api) {
     } catch (err) { /* commit failure does not affect state cleanup */ }
   }
 
-  function makeWheel (x, y, sx, sy, deltaY) {
+  function makeWheel (x, y, sx, sy, deltaY, ctrl, deltaX) {
     var opts = {
       bubbles: true, cancelable: true, view: window, detail: 0,
       clientX: x, clientY: y, screenX: sx, screenY: sy,
       button: 0, buttons: 0,
-      ctrlKey: true,       // scratch-blocks uses this to distinguish zoom from pan
+      ctrlKey: ctrl !== false, // scratch-blocks uses this to distinguish zoom from pan
       metaKey: false, shiftKey: false, altKey: false,
-      deltaX: 0, deltaY: deltaY, deltaZ: 0, deltaMode: 0
+      deltaX: deltaX || 0, deltaY: deltaY, deltaZ: 0, deltaMode: 0
     };
     var ev;
     if (typeof WheelEvent === 'function') {
@@ -130,7 +141,7 @@ export default function (api) {
       } else {
         ev = document.createEvent('MouseEvents');
         ev.initMouseEvent('wheel', true, true, window, 0,
-          sx, sy, x, y, true, false, false, false, 0, null);
+          sx, sy, x, y, ctrl !== false, false, false, false, 0, null);
       }
       ['deltaX', 'deltaY', 'deltaZ', 'deltaMode', 'ctrlKey'].forEach(function (k) {
         try { Object.defineProperty(ev, k, {value: opts[k], configurable: true}); }
@@ -155,10 +166,9 @@ export default function (api) {
   }
 
   function dispatchZoom (x, y, sx, sy) {
-    if (Math.abs(pendingDist) < MIN_DELTA_PX) return;
+    if (Math.abs(pendingDist) < MIN_DELTA_PX) return false;
     var ev = makeWheel(x, y, sx, sy, -GAIN * pendingDist);
     pendingDist = 0;
-    lastDispatch = Date.now();
     var target = pickTarget(x, y);
     if (target) target.dispatchEvent(ev);
     if (!ev.defaultPrevented && document.querySelector) {
@@ -171,6 +181,45 @@ export default function (api) {
         }
       }
     }
+    return true;
+  }
+
+  // scratch-blocks' onMouseWheel_ does `scrollX -= deltaX; scrollY -= deltaY`
+  // for a plain wheel (ctrlKey false). Feed it the two-finger midpoint delta
+  // with the sign flipped so the workspace follows the fingers.
+  function workspaceBg () {
+    return document.querySelector('.blocklySvg .blocklyWorkspace > rect') ||
+      document.querySelector('.blocklyWorkspace > rect');
+  }
+
+  function dispatchPan (x, y, sx, sy) {
+    var dx = -PAN_GAIN * pendingPanX;
+    var dy = -PAN_GAIN * pendingPanY;
+    if (Math.abs(dx) < MIN_DELTA_PX && Math.abs(dy) < MIN_DELTA_PX) return false;
+    pendingPanX = 0; pendingPanY = 0;
+    var ev = makeWheel(x, y, sx, sy, dy, false, dx);
+    var target = pickTarget(x, y);
+    // Only the blocks workspace gets pan wheels. The paint editor has its own
+    // (different) wheel pan semantics, so leave that area to pinch zoom only.
+    if (target && typeof target.closest === 'function' &&
+        target.closest('.blocklySvg, .injectionDiv, .blocklyWorkspace')) {
+      target.dispatchEvent(ev);
+    }
+    if (!ev.defaultPrevented) {
+      var bg = workspaceBg();
+      if (bg && bg !== target) {
+        var rect = bg.getBoundingClientRect ? bg.getBoundingClientRect() : null;
+        if (rect && x >= rect.left && x <= rect.right && y >= rect.top && y <= rect.bottom) {
+          bg.dispatchEvent(makeWheel(x, y, sx, sy, dy, false, dx));
+        }
+      }
+    }
+    return true;
+  }
+
+  function flushPan () {
+    if (!lastCenter) return;
+    dispatchPan(lastCenter.x, lastCenter.y, lastCenter.sx, lastCenter.sy);
   }
 
   function reset (suppressClicks) {
@@ -178,6 +227,8 @@ export default function (api) {
     active = false;
     lastDist = 0;
     pendingDist = 0;
+    lastCenter = null;
+    pendingPanX = 0; pendingPanY = 0;
     firstTouch = null;
   }
 
@@ -246,6 +297,8 @@ export default function (api) {
     active = true;
     lastDist = dist(e.touches[0], e.touches[1]);
     pendingDist = 0;
+    lastCenter = center(e.touches[0], e.touches[1]);
+    pendingPanX = 0; pendingPanY = 0;
     if (!guarded) cancelPendingStroke(firstTouch || e.touches[0]);
     stopEvent(e);
   }, {capture: true, passive: false});
@@ -274,18 +327,24 @@ export default function (api) {
       active = true;
       lastDist = dist(e.touches[0], e.touches[1]);
       pendingDist = 0;
+      lastCenter = center(e.touches[0], e.touches[1]);
+      pendingPanX = 0; pendingPanY = 0;
       return;
     }
     var d = dist(e.touches[0], e.touches[1]);
     pendingDist += d - lastDist;
     lastDist = d;
+    var c = center(e.touches[0], e.touches[1]);
+    if (lastCenter) {
+      pendingPanX += c.x - lastCenter.x;
+      pendingPanY += c.y - lastCenter.y;
+    }
+    lastCenter = c;
 
     if (Date.now() - lastDispatch < MIN_INTERVAL_MS) return;
-    var x = (e.touches[0].clientX + e.touches[1].clientX) / 2;
-    var y = (e.touches[0].clientY + e.touches[1].clientY) / 2;
-    var sx = (e.touches[0].screenX + e.touches[1].screenX) / 2;
-    var sy = (e.touches[0].screenY + e.touches[1].screenY) / 2;
-    dispatchZoom(x, y, sx, sy);
+    var zoomed = dispatchZoom(c.x, c.y, c.sx, c.sy);
+    var panned = dispatchPan(c.x, c.y, c.sx, c.sy);
+    if (zoomed || panned) lastDispatch = Date.now();
   }, {capture: true, passive: false});
 
   function onEnd (e) {
@@ -304,6 +363,7 @@ export default function (api) {
         var t = e.changedTouches && e.changedTouches[0];
         if (t) dispatchZoom(t.clientX, t.clientY, t.screenX, t.screenY);
       }
+      flushPan();
       stopEvent(e);
       draining = false;
       reset(true);
@@ -319,6 +379,7 @@ export default function (api) {
       var t2 = (e.touches && e.touches[0]) || (e.changedTouches && e.changedTouches[0]);
       if (t2) dispatchZoom(t2.clientX, t2.clientY, t2.screenX, t2.screenY);
     }
+    if (active) flushPan();
     if (active && e.cancelable) e.preventDefault();
     reset(true);
   }
