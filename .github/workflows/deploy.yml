@@ -199,15 +199,15 @@ jobs:
       run: |
         cp build/index.html build/player.html
         cp build/editor.html build/index.html
-    - name: Set auto-fit mobile viewport scale (native scaling)
+    - name: Set auto-fit mobile viewport scale (native scaling, protected)
       run: |
         python3 - <<'PY'
         import pathlib, re, shutil
 
-        # Native viewport scaling, fully automatic: one tiny inline <script> in <head>
-        # reads the device's own screen size and scales the 1024x640 editor to fit.
-        # No panel, no saved preference, no URL override, no CSS transform, no addon
-        # runner, no l10n wait -- nothing a customized mobile WebView can stall on.
+        # Native viewport scaling with the meta protected against late rewrites for WebViews that
+        # ignore `initial-scale < 1` (a known Android WebView behavior, especially with
+        # useWideViewPort). Everything is inline in <head>: no webpack chunk, no addon
+        # runner, no l10n wait, no CSS calc(length / var(number)).
         #
         # Build-time fallback in case the script never runs:
         DEFAULT = 0.5
@@ -216,21 +216,18 @@ jobs:
 
         root = pathlib.Path('.')
 
-        # Retire the responsive-editor addon entirely: no registration, no leftover
-        # sources that could be picked up by a future pull.js run.
+        # Retire the responsive-editor addon entirely.
         shutil.rmtree(root / 'src/addons/addons/responsive-editor', ignore_errors=True)
 
         SCRIPT = r'''<script id="tw-viewport-control">
         (function () {
           var DW = 1024, DH = 640, MIN = 0.2, MAX = 2;
-          var last = null;
+          var last = null, observing = false, queued = false;
 
           function dims() {
             var w = (window.screen && screen.width) || 0;
             var h = (window.screen && screen.height) || 0;
             if (!w || !h) return null;
-            // Some customized WebViews keep screen.width/height in portrait even after
-            // rotation. Use the orientation angle to swap them in that case.
             var a = (screen.orientation && screen.orientation.angle);
             if (a === undefined || a === null) a = window.orientation || 0;
             if ((Math.abs(a) === 90 || Math.abs(a) === 270) && w < h) {
@@ -238,33 +235,83 @@ jobs:
             }
             return [w, h];
           }
-
-          function apply() {
+          function target() {
             var d = dims();
-            if (!d) return;
-            var s = Math.min(MAX, Math.max(MIN, Math.min(d[0] / DW, d[1] / DH)));
-            if (last !== null && Math.abs(s - last) < 0.0001) return;
-            last = s;
+            if (!d) return null;
+            return Math.min(MAX, Math.max(MIN, Math.min(d[0] / DW, d[1] / DH)));
+          }
+          function metaEl() {
             var m = document.querySelector('meta[name="viewport"]');
             if (!m) {
               m = document.createElement('meta');
               m.name = 'viewport';
               document.head.insertBefore(m, document.head.firstChild);
             }
-            // "user-scalable=no" matches what the pinch-zoom addon wants, so it will
-            // leave our meta alone instead of rewriting it on DOMContentLoaded.
-            m.setAttribute('content', 'width=device-width, initial-scale=' + s +
-              ', maximum-scale=' + s + ', user-scalable=no');
+            return m;
+          }
+          function contentFor(s) {
+            return 'width=device-width, initial-scale=' + s +
+              ', maximum-scale=' + s + ', user-scalable=no';
           }
 
-          apply();
-          window.addEventListener('orientationchange', function () { setTimeout(apply, 150); });
-          window.addEventListener('resize', apply);
+          // Own the meta for the whole session. Two things push the page back to
+          // desktop size after a correct first paint:
+          // 1) the addon runner / a late style or l10n bundle rewrites viewport;
+          // 2) some WebViews re-layout after paint using the pre-meta 980px layout
+          //    viewport, and the extra width becomes scrollable content.
+          // Re-asserting the exact same value after mount fixes both.
+          function write(s, force) {
+            var m = metaEl();
+            if (!force && last !== null && Math.abs(s - last) < 0.0001 &&
+                m.getAttribute('content') === contentFor(s)) return;
+            last = s;
+            m.setAttribute('content', contentFor(s));
+          }
+          function apply(force) {
+            var s = target();
+            if (s === null) return;
+            write(s, !!force);
+            // Screen dimensions can lag behind rotation on customized WebViews.
+            setTimeout(function () { apply(false); }, 150);
+            setTimeout(function () { apply(false); }, 500);
+          }
+          function watch() {
+            if (observing || !window.MutationObserver) return;
+            var m = metaEl();
+            var mo = new MutationObserver(function () {
+              var s = target();
+              if (s === null) return;
+              if (metaEl().getAttribute('content') !== contentFor(s) && !queued) {
+                queued = true;
+                requestAnimationFrame(function () { queued = false; apply(true); });
+              }
+            });
+            mo.observe(m, {attributes: true, attributeFilter: ['content']});
+            observing = true;
+          }
+
+          apply(true);
+          watch();
+          document.addEventListener('DOMContentLoaded', function () { apply(true); watch(); });
+          window.addEventListener('load', function () { apply(true); watch(); });
+          window.addEventListener('orientationchange', function () {
+            apply(true);
+            setTimeout(function () { apply(true); }, 150);
+            setTimeout(function () { apply(true); }, 500);
+          });
+          window.addEventListener('resize', function () { apply(true); });
+          // React mounts the editor after load. Keep owning the meta while addons
+          // and styles settle, then stop (no permanent timer, no saved preference).
+          var ticks = 0;
+          var timer = setInterval(function () {
+            apply(false);
+            if (++ticks >= 8) clearInterval(timer);
+          }, 250);
         })();
         </script>'''
 
         meta = ('<meta name="viewport" content="width=device-width, initial-scale=' +
-                str(DEFAULT) + ', maximum-scale=' + str(DEFAULT) + ', user-scalable=0">')
+                str(DEFAULT) + ', maximum-scale=' + str(DEFAULT) + ', user-scalable=no">')
 
         count = 0
         changed = 0
@@ -272,6 +319,8 @@ jobs:
             t = p.read_text()
             t2 = re.sub(r'<meta\s+name=["\']viewport["\'][^>]*>', '', t, flags=re.I)
             t2 = re.sub(r'<script id="tw-viewport-control">.*?</script>', '', t2, flags=re.S)
+            # Meta first, script second: the browser must never do a first
+            # layout pass with the default 980px viewport.
             if '<head>' in t2:
                 t2 = t2.replace('<head>', '<head>' + meta + SCRIPT, 1)
             else:
@@ -281,10 +330,10 @@ jobs:
                 changed += 1
             count += 1
             assert len(re.findall(r'<meta\s+name=["\']viewport["\']', t2)) == 1, f'{p.name}: viewport meta not unique'
-            assert t2.count('id="tw-viewport-control"') == 1, f'{p.name}: auto script not unique'
-            print(f'  {p.name}: fallback {DEFAULT}, auto-fit on load')
+            assert t2.count('id="tw-viewport-control"') == 1, f'{p.name}: script not unique'
+            print(f'  {p.name}: auto-fit + protected')
         assert count > 0, 'no html files in build/'
-        print(f'Auto-fit native viewport scale present in {count} html files ({changed} rewritten)')
+        print(f'Auto-fit protected viewport scale present in {count} html files ({changed} rewritten)')
         PY
     - uses: actions/configure-pages@v4
     - uses: actions/upload-pages-artifact@v3
