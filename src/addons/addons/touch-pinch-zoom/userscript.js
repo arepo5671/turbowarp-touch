@@ -21,7 +21,6 @@ export default function (api) {
   var pendingDist = 0;
   var lastCenter = null;         // midpoint of the two fingers, for panning
   var pendingPanX = 0, pendingPanY = 0;
-  var hitToleranceValue = 2;    // live value read by the patched TOLERANCE getters
   var lastDispatch = 0;
   var suppressUntil = 0;
   var firstTouch = null;
@@ -60,30 +59,65 @@ export default function (api) {
     return (isFinite(s) && s > 0) ? s : 1;
   }
 
-  // scratch-paint hit-tests the selection / rotation handles with
-  // `tolerance: Tool.TOLERANCE / paper.view.zoom` and TOLERANCE is 2. Both that
-  // tolerance and the handle radius are in project units, so on screen the
-  // effective radius is `(TOLERANCE + 4) * viewportScale` -- only a few physical
-  // pixels once the editor is fitted to a phone, far below a fingertip.
-  // Keep that radius constant in *screen* px by redefining the tool classes'
-  // static TOLERANCE getter. Runtime-only, no third-party source is modified.
-  function updateHitTolerance () {
-    hitToleranceValue = Math.max(2, HANDLE_HIT_SCREEN_PX / fitScale() - 4);
-    var p = window.paper;
-    if (!p || !p.tools) return;
-    for (var i = 0; i < p.tools.length; i++) {
-      var ctor = p.tools[i] && p.tools[i].constructor;
-      if (!ctor || ctor.__twHitTolerancePatched) continue;
-      var d = Object.getOwnPropertyDescriptor(ctor, 'TOLERANCE');
-      if (!d || typeof d.get !== 'function') continue;
+  // scratch-paint hit-tests handles and ordinary artwork with the SAME static
+  // `Tool.TOLERANCE` (2), often in ONE hitTestAll call (the bounding-box tool's
+  // match() accepts both helper handles and normal items). Redefining that
+  // getter made handles easy to grab, but it also widened every "did I click a
+  // shape?" test to ~22 screen px, so tapping blank space next to a square
+  // selected it.
+  //
+  // Leave the static getter alone. Wrap hitTest/hitTestAll instead: for
+  // handle-capable lookups, retry with a large tolerance, but ACCEPT the
+  // enlargement only when a handle really was hit. Otherwise fall back to the
+  // original tolerance, so blank space never selects anything.
+  function isHandleCapable (opts) {
+    if (!opts) return false;
+    if (opts.handles === true) return true;
+    var f = opts.match;
+    if (typeof f === 'function') {
       try {
-        Object.defineProperty(ctor, 'TOLERANCE', {
-          configurable: true,
-          get: function () { return hitToleranceValue; }
-        });
-        ctor.__twHitTolerancePatched = true;
-      } catch (err) { /* a frozen tool class just keeps its own tolerance */ }
+        var s = Function.prototype.toString.call(f);
+        return s.indexOf('isScaleHandle') !== -1 || s.indexOf('isRotHandle') !== -1;
+      } catch (err) { /* opaque match function: treat as ordinary lookup */ }
     }
+    return false;
+  }
+
+  function isHandleHit (h) {
+    if (!h) return false;
+    if (h.type && String(h.type).indexOf('handle') !== -1) return true;
+    var d = h.item && h.item.data;
+    return !!(d && (d.isScaleHandle || d.isRotHandle));
+  }
+
+  function patchHitTests () {
+    var p = window.paper;
+    if (!p || !p.Project || !p.Project.prototype) return;
+    var proto = p.Project.prototype;
+    if (proto.__twHitTestPatched) return;
+    ['hitTest', 'hitTestAll'].forEach(function (name) {
+      var orig = proto[name];
+      if (typeof orig !== 'function') return;
+      proto[name] = function (point, opts) {
+        var res = orig.call(this, point, opts);
+        if (!isHandleCapable(opts)) return res;
+        var view = this && this.view;
+        var zoom = (view && view.zoom) || 1;
+        var big = Math.max(2, HANDLE_HIT_SCREEN_PX / fitScale() - 4) / zoom;
+        var copy = {};
+        for (var k in opts) {
+          if (Object.prototype.hasOwnProperty.call(opts, k)) copy[k] = opts[k];
+        }
+        copy.tolerance = big;
+        var wide = orig.call(this, point, copy);
+        var list = Array.isArray(wide) ? wide : (wide ? [wide] : []);
+        for (var i = 0; i < list.length; i++) {
+          if (isHandleHit(list[i])) return wide;
+        }
+        return res;                       // no handle nearby: keep native radius
+      };
+    });
+    proto.__twHitTestPatched = true;
   }
 
   function cloneTouches (list) {
@@ -307,7 +341,7 @@ export default function (api) {
 
   document.addEventListener('touchstart', function (e) {
     if (e.__twSynthetic) return;
-    updateHitTolerance();
+    patchHitTests();
 
     if (draining) { stopEvent(e); return; }   // no new finger may leak through
     if (e.touches.length >= 3) {
@@ -435,16 +469,33 @@ export default function (api) {
     document.addEventListener(type, blockSinglePointer, true);
   });
 
-  window.addEventListener('resize', function () { updateHitTolerance(); positionKeybar(); });
-  window.addEventListener('orientationchange', function () { updateHitTolerance(); positionKeybar(); });
-  updateHitTolerance();
+  window.addEventListener('resize', function () { patchHitTests(); positionKeybar(); });
+  window.addEventListener('orientationchange', function () { patchHitTests(); positionKeybar(); });
+  patchHitTests();
 
   var style = document.createElement('style');
-  style.textContent = PAINT_CANVAS_SELECTOR + ' { touch-action: none; }';
+  style.textContent = PAINT_CANVAS_SELECTOR + ' { touch-action: none; }' +
+    // Android / HarmonyOS WebViews special-case inputs whose font-size is
+    // below 16px: on focus they zoom (blocked by maximum-scale) OR pan the
+    // visual viewport to bring the field into view, which makes the whole
+    // costume canvas appear to jump sideways. A 16px font removes the trigger.
+    // Layout boxes stay the same; only the glyphs get slightly larger.
+    'input[class*="input_input-form"], input[class*="sa-find-input"],' +
+    'input[class*="sa-onion-settings-input"] { font-size: 16px !important; }';
   if (document.head) document.head.appendChild(style);
   else document.addEventListener('DOMContentLoaded', function () {
     (document.head || document.documentElement).appendChild(style);
   }, {once: true});
+
+  // Belt and braces: if a WebView still pans horizontally to reveal a focused
+  // field, pull the page back to x=0 without disturbing vertical scroll (the
+  // soft keyboard legitimately changes that).
+  document.addEventListener('focusin', function (e) {
+    if (!e.target || e.target.tagName !== 'INPUT') return;
+    if (window.scrollX) {
+      try { window.scrollTo(0, window.scrollY); } catch (err) { /* ignore */ }
+    }
+  }, true);
 
   // ---------- Seven on-screen keys: three latching modifiers + four arrows ----------
   // A locked modifier is NOT held globally: a permanently-down Shift would turn
