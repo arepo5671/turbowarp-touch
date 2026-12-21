@@ -4,7 +4,7 @@ This is a TurboWarp mobile adaptation fork.
 
 The page layout has been adjusted to fit mobile screens.
 
-One addon is added: Touch Pinch Zoom (`touch-pinch-zoom`). On the Blockly workspace and the costume canvas, a two-finger pinch is converted into a `ctrlKey` wheel event, so spreading zooms in and pinching zooms out.
+One addon is added: Touch Optimization. It enables two-finger pinch-to-zoom and pan on the Blockly and costume canvases, enlarges the costume editor's selection-handle hit area, and adds an on-screen bar with Shift, Ctrl, Alt and arrow keys.
 
 One extension is added: Virtual Controls (`virtual-controls.js`). Loaded as a custom extension, it lets a project create named virtual buttons and joysticks; presses become keyboard events.
 
