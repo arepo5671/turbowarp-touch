@@ -490,55 +490,11 @@ export default function (api) {
   patchHitTests();
 
   var style = document.createElement('style');
-  style.textContent = PAINT_CANVAS_SELECTOR + ' { touch-action: none; }' +
-    // Android / HarmonyOS WebViews special-case inputs whose font-size is
-    // below 16px: on focus they zoom (blocked by maximum-scale) OR pan the
-    // visual viewport to bring the field into view, which makes the whole
-    // costume canvas appear to jump sideways. A 16px font removes the trigger.
-    // Layout boxes stay the same; only the glyphs get slightly larger.
-    'input[class*="input_input-form"], input[class*="sa-find-input"],' +
-    'input[class*="sa-onion-settings-input"] { font-size: 16px !important; }';
+  style.textContent = PAINT_CANVAS_SELECTOR + ' { touch-action: none; }';
   if (document.head) document.head.appendChild(style);
   else document.addEventListener('DOMContentLoaded', function () {
     (document.head || document.documentElement).appendChild(style);
   }, {once: true});
-
-  // HarmonyOS / Android WebViews pan the VISUAL viewport (not always window
-  // scrollX) to bring a focused input into view. That sideways pan is what makes
-  // the costume artwork appear to jump to the right while renaming. Keeping the
-  // font at 16px removes the zoom trigger, but the pan can still happen, so
-  // guard it continuously while a field has focus.
-  var inputFocused = false;
-
-  function recenterHorizontal () {
-    if (!inputFocused) return;
-    try { if (window.scrollX) window.scrollTo(0, window.scrollY); } catch (err) { /* ignore */ }
-    try { if (document.documentElement.scrollLeft) document.documentElement.scrollLeft = 0; } catch (err) { /* ignore */ }
-    try { if (document.body.scrollLeft) document.body.scrollLeft = 0; } catch (err) { /* ignore */ }
-    // Some WebViews scroll an ancestor container instead of the document.
-    var el = document.activeElement;
-    while (el && el !== document.documentElement) {
-      try { if (el.scrollLeft) el.scrollLeft = 0; } catch (err) { /* ignore */ }
-      el = el.parentElement;
-    }
-  }
-
-  document.addEventListener('focusin', function (e) {
-    if (!e.target || e.target.tagName !== 'INPUT') return;
-    inputFocused = true;
-    // WebViews pan asynchronously, sometimes several frames after focus.
-    [0, 16, 50, 120, 250, 500, 900].forEach(function (d) {
-      setTimeout(recenterHorizontal, d);
-    });
-  }, true);
-  document.addEventListener('focusout', function (e) {
-    if (e.target && e.target.tagName === 'INPUT') inputFocused = false;
-  }, true);
-  window.addEventListener('scroll', recenterHorizontal, true);
-  if (window.visualViewport) {
-    window.visualViewport.addEventListener('scroll', recenterHorizontal);
-    window.visualViewport.addEventListener('resize', recenterHorizontal);
-  }
 
   // ---------- Seven on-screen keys: three latching modifiers + four arrows ----------
   // A locked modifier is NOT held globally: a permanently-down Shift would turn
