@@ -67,9 +67,10 @@ export default function (api) {
   // selected it.
   //
   // Leave the static getter alone. Wrap hitTest/hitTestAll instead: for
-  // handle-capable lookups, retry with a large tolerance, but ACCEPT the
-  // enlargement only when a handle really was hit. Otherwise fall back to the
-  // original tolerance, so blank space never selects anything.
+  // handle-capable lookups, retry with a large tolerance but return ONLY the
+  // handle hits from that wide result. Returning the whole wide result would
+  // leak normal artwork selected by the large tolerance -- that is exactly the
+  // "I tapped blank space and the square got selected" bug.
   function isHandleCapable (opts) {
     if (!opts) return false;
     if (opts.handles === true) return true;
@@ -111,10 +112,25 @@ export default function (api) {
         copy.tolerance = big;
         var wide = orig.call(this, point, copy);
         var list = Array.isArray(wide) ? wide : (wide ? [wide] : []);
+        var handles = [];
         for (var i = 0; i < list.length; i++) {
-          if (isHandleHit(list[i])) return wide;
+          if (isHandleHit(list[i])) handles.push(list[i]);
         }
-        return res;                       // no handle nearby: keep native radius
+        if (!handles.length) return res;  // no handle nearby: keep native radius
+        // Merge with hits already found at native tolerance, de-duplicated.
+        var base = Array.isArray(res) ? res : (res ? [res] : []);
+        var seen = {}, merged = [];
+        for (var j = 0; j < base.length; j++) {
+          if (base[j] && !seen[base[j].type + ':' + (base[j].item && base[j].item.id)]) {
+            seen[base[j].type + ':' + (base[j].item && base[j].item.id)] = 1;
+            merged.push(base[j]);
+          }
+        }
+        for (j = 0; j < handles.length; j++) {
+          var key = handles[j].type + ':' + (handles[j].item && handles[j].item.id);
+          if (!seen[key]) { seen[key] = 1; merged.push(handles[j]); }
+        }
+        return name === 'hitTestAll' ? merged : (merged[0] || null);
       };
     });
     proto.__twHitTestPatched = true;
@@ -487,15 +503,42 @@ export default function (api) {
     (document.head || document.documentElement).appendChild(style);
   }, {once: true});
 
-  // Belt and braces: if a WebView still pans horizontally to reveal a focused
-  // field, pull the page back to x=0 without disturbing vertical scroll (the
-  // soft keyboard legitimately changes that).
+  // HarmonyOS / Android WebViews pan the VISUAL viewport (not always window
+  // scrollX) to bring a focused input into view. That sideways pan is what makes
+  // the costume artwork appear to jump to the right while renaming. Keeping the
+  // font at 16px removes the zoom trigger, but the pan can still happen, so
+  // guard it continuously while a field has focus.
+  var inputFocused = false;
+
+  function recenterHorizontal () {
+    if (!inputFocused) return;
+    try { if (window.scrollX) window.scrollTo(0, window.scrollY); } catch (err) { /* ignore */ }
+    try { if (document.documentElement.scrollLeft) document.documentElement.scrollLeft = 0; } catch (err) { /* ignore */ }
+    try { if (document.body.scrollLeft) document.body.scrollLeft = 0; } catch (err) { /* ignore */ }
+    // Some WebViews scroll an ancestor container instead of the document.
+    var el = document.activeElement;
+    while (el && el !== document.documentElement) {
+      try { if (el.scrollLeft) el.scrollLeft = 0; } catch (err) { /* ignore */ }
+      el = el.parentElement;
+    }
+  }
+
   document.addEventListener('focusin', function (e) {
     if (!e.target || e.target.tagName !== 'INPUT') return;
-    if (window.scrollX) {
-      try { window.scrollTo(0, window.scrollY); } catch (err) { /* ignore */ }
-    }
+    inputFocused = true;
+    // WebViews pan asynchronously, sometimes several frames after focus.
+    [0, 16, 50, 120, 250, 500, 900].forEach(function (d) {
+      setTimeout(recenterHorizontal, d);
+    });
   }, true);
+  document.addEventListener('focusout', function (e) {
+    if (e.target && e.target.tagName === 'INPUT') inputFocused = false;
+  }, true);
+  window.addEventListener('scroll', recenterHorizontal, true);
+  if (window.visualViewport) {
+    window.visualViewport.addEventListener('scroll', recenterHorizontal);
+    window.visualViewport.addEventListener('resize', recenterHorizontal);
+  }
 
   // ---------- Seven on-screen keys: three latching modifiers + four arrows ----------
   // A locked modifier is NOT held globally: a permanently-down Shift would turn
@@ -723,10 +766,12 @@ export default function (api) {
   }
 
   function startKeybarObserver () {
+    patchHitTests();
     var target = document.body || document.documentElement;
     if (target && typeof MutationObserver === 'function') {
       var pendingLayout = false;
       var keybarObserver = new MutationObserver(function () {
+        patchHitTests();                       // paper mounts with the costume tab
         ensureKeybar();
         if (!pendingLayout) {
           pendingLayout = true;
