@@ -22,7 +22,7 @@
   var REPEAT_INTERVAL_MS = 33;
   // A tap must stay down long enough for the VM to sample at least one frame.
   var MIN_HOLD_MS = 60;
-  // Keep the reporter visible across several VM ticks after a very short tap.
+  // Keep the boolean reporter true across several VM ticks after a short tap.
   var MIN_OUTPUT_DISPLAY_MS = 150;
 
   var KEY_ALIASES = {
@@ -68,6 +68,9 @@
     'virtualcontrols.blocks.setButtonKey': '\u8bbe\u7f6e [CONTROL] \u6309\u952e [KEY]',
     'virtualcontrols.blocks.setJoystickKey': '\u8bbe\u7f6e [CONTROL] [DIRECTION] \u65b9\u5411\u6309\u952e [KEY]',
     'virtualcontrols.blocks.angle': '[CONTROL] \u7684\u89d2\u5ea6',
+    // The boolean block shows only the control's name, so its text is the
+    // same placeholder in every language; no wording is translated here.
+    'virtualcontrols.blocks.name': '[CONTROL]',
     'virtualcontrols.blocks.show': '\u663e\u793a [CONTROL]',
     'virtualcontrols.blocks.hide': '\u9690\u85cf [CONTROL]',
     'virtualcontrols.menu.noControls': '\uff08\u5148\u521b\u5efa\u4e00\u4e2a\u63a7\u4ef6\uff09',
@@ -138,8 +141,13 @@
       }
     }
   ];
-  var CREATE_TEXTS = {};
-  SECTIONS.forEach(function (s) { CREATE_TEXTS[s.createText] = true; });
+  // The create buttons are localized, so their current labels are computed
+  // on demand rather than frozen at load time.
+  function isCreateButtonText (text) {
+    return SECTIONS.some(function (s) {
+      return T(s.createId, s.createDefault, s.createDesc) === text;
+    });
+  }
   var LABEL_TYPES = SECTIONS.map(function (s) { return 'virtualcontrols_' + s.blocks.label; });
   var POSITION_TYPES = SECTIONS.map(function (s) { return 'virtualcontrols_' + s.blocks.position; });
 
@@ -185,22 +193,6 @@
 
   function keyLabel (key) {
     return key === ' ' ? 'space' : String(key);
-  }
-
-  // Reporter values use Scratch's own key names, the same spellings accepted
-  // by the "set key" blocks, rather than the DOM KeyboardEvent.key values.
-  var DISPLAY_KEY_NAMES = {
-    ' ': 'space',
-    'Enter': 'enter',
-    'ArrowUp': 'up arrow', 'ArrowDown': 'down arrow',
-    'ArrowLeft': 'left arrow', 'ArrowRight': 'right arrow',
-    'Shift': 'shift', 'Control': 'control', 'Alt': 'alt',
-    'Escape': 'escape', 'Backspace': 'backspace', 'Tab': 'tab',
-    'any': 'any'
-  };
-  function keyDisplayName (key) {
-    if (key === null || key === undefined) return '';
-    return DISPLAY_KEY_NAMES[key] || String(key);
   }
 
   function keyInfo (key) {
@@ -692,9 +684,15 @@
           }
           blocks.push(item);
         }
-        // A round reporter that reports nothing. It only carries the name and
-        // the flyout checkbox, like a variable block.
-        push(op.label, 'controlLabel', '[CONTROL]', null, true);
+        // A hexagonal boolean reporter: it reports whether this control is
+        // currently sending any key. It has no inputs, so TurboWarp's
+        // _buildBlockJSON gives it checkboxInFlyout = true (BOOLEAN is
+        // included alongside REPORTER there); the checkbox still toggles the
+        // control's visibility like a variable monitor checkbox.
+        push(op.label, 'controlPressed',
+          T('virtualcontrols.blocks.name', '[CONTROL]',
+            'Boolean reporter showing only the control name, true while it sends a key'),
+          null, true, {blockType: BlockType.BOOLEAN});
         push(op.position, 'setPosition', T('virtualcontrols.blocks.setPosition', 'set [CONTROL] x: [X] y: [Y]', 'Command that sets a control position'), {
           X: {type: ArgumentType.NUMBER, defaultValue: 0},
           Y: {type: ArgumentType.NUMBER, defaultValue: 0}
@@ -1014,7 +1012,8 @@
       return this.element('button', {text: text, callbackKey: key});
     }
 
-    // One reporter per control, with the id that the flyout's checkbox uses.
+    // One boolean reporter per control, with the id that the flyout's
+    // checkbox uses.
     reporterNode (slot, labelOpcode) {
       return this.element('block', {
         type: 'virtualcontrols_' + labelOpcode,
@@ -1137,9 +1136,10 @@
       return this.controls[slot] || null;
     }
 
-    // A reporter with no inputs gets checkboxInFlyout = true from TurboWarp's
-    // runtime (see _buildBlockJSON). Wire that checkbox to the visibility of
-    // the matching control, like a variable monitor checkbox.
+    // A REPORTER or BOOLEAN block with no inputs gets checkboxInFlyout = true
+    // from TurboWarp's runtime (see _buildBlockJSON, where BOOLEAN is handled
+    // next to REPORTER). Wire that checkbox to the visibility of the matching
+    // control, like a variable monitor checkbox.
     installCheckboxHooks (flyout) {
       var B = window.Blockly;
       var VF = B && B.VerticalFlyout;
@@ -1215,7 +1215,7 @@
       var orig = F.prototype.addTextSvg;
       var wrapped = function (isLabel) {
         orig.call(this, isLabel);
-        if (isLabel || !CREATE_TEXTS[this.text_]) return;
+        if (isLabel || !isCreateButtonText(this.text_)) return;
         var width = nativeCreateButtonWidth();
         if (!width || !this.svgGroup_) return;
         this.width = width;
@@ -1852,6 +1852,14 @@
         if (pid !== -1) self.activePointers[pid] = true;
         var state = 'active';
         var active = startActive(down);
+        // A press anywhere on the joystick base is already a direction, not
+        // just the knob: apply the down coordinates immediately. Otherwise
+        // the knob sits in the center until the first move event, so tapping
+        // the wheel appears to do nothing and only dragging from the knob
+        // works. The knob has pointer-events: none; the base owns the session.
+        if (active && active.move) {
+          try { active.move(down); } catch (e) { /* ignore */ }
+        }
         var timer = 0;
         var key = String(pid);
 
@@ -2478,21 +2486,21 @@
       this.refreshToolbox();
     }
 
-    // Report the key currently active through this control.
-    controlLabel (args) {
+    // Boolean reporter: true while this control is sending at least one key.
+    // Buttons use their short-tap output hold, joysticks their live directions,
+    // so both stay true for the same interval the old name reporter showed a
+    // key name. Unlike Scratch's "key pressed?" this is per control, so two
+    // controls bound to the same key are independent.
+    controlPressed (args) {
       var rec = this.controls[String((args && args.CONTROL) || '')];
-      if (!rec) return '';
-      var keys = [];
+      if (!rec || rec.cfg.visible === false) return false;
       if (rec.opcode === 'addJoystick') {
-        ['up', 'down', 'left', 'right'].forEach(function (d) {
-          if (!rec.directions || !rec.directions[d]) return;
-          var key = rec.cfg.joystickKeys[d];
-          if (key && keys.indexOf(key) === -1) keys.push(key);
+        if (!rec.directions) return false;
+        return ['up', 'down', 'left', 'right'].some(function (d) {
+          return !!(rec.directions[d] && rec.cfg.joystickKeys[d]);
         });
-      } else if (rec.outputs) {
-        keys = Object.keys(rec.outputs);
       }
-      return keys.map(keyDisplayName).join(', ');
+      return !!(rec.outputs && Object.keys(rec.outputs).length);
     }
 
     // Report the push angle in Scratch's direction convention: 0 = up,
