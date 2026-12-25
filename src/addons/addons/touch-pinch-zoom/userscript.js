@@ -627,6 +627,14 @@ export default function (api) {
     b.setAttribute('tabindex', '-1');
     b.textContent = k.label;
     b.className = nativeBtnClass || '';
+    // The keybar is torn down and rebuilt whenever the costume tab is remounted
+    // (switching to Code / another tab and back). `locked` lives in this closure
+    // and survives, so rebuild the visual latch state too, otherwise the keys
+    // still work but look unpressed.
+    if (k.mod && locked[k.mod]) {
+      b.classList.add('on');
+      if (nativeHiClass) b.classList.add(nativeHiClass);
+    }
     if (isArrow) {
       b.style.gridColumn = String(k.col);
       b.style.gridRow = String(k.row);
