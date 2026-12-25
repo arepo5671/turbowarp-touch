@@ -225,19 +225,29 @@ jobs:
         (function () {
           var DW = 1024, DH = 640, MIN = 0.2, MAX = 2;
           function apply() {
-            var w = (window.screen && screen.width) || 0;
-            var h = (window.screen && screen.height) || 0;
-            if (!w || !h) return;
-            var a = (screen.orientation && screen.orientation.angle);
-            if (a === undefined || a === null) a = window.orientation || 0;
-            if ((Math.abs(a) === 90 || Math.abs(a) === 270) && w < h) { var t2 = w; w = h; h = t2; }
-            var s = Math.min(MAX, Math.max(MIN, Math.min(w / DW, h / DH)));
             var m = document.querySelector('meta[name="viewport"]');
             if (!m) {
               m = document.createElement('meta');
               m.name = 'viewport';
               document.head.insertBefore(m, document.head.firstChild);
             }
+            // innerWidth/innerHeight are the LAYOUT viewport AFTER the scale in
+            // the meta is applied, so multiplying them back by that scale yields
+            // the device's real usable CSS area. This avoids relying on
+            // screen.width/height: some Android / HarmonyOS WebViews report
+            // physical pixels instead of CSS px, some keep portrait values in
+            // landscape, and fullscreen insets / status bar / WebToApp content
+            // padding reduce the usable height without changing screen.height.
+            // Any of those made s too large, so the layout viewport fell below
+            // the editor's 640px min-height and the page needed vertical scroll.
+            // One pass converges: device area = inner size * current scale,
+            // and s = min(deviceW / DW, deviceH / DH).
+            var mm = /initial-scale=([\d.]+)/.exec(m.getAttribute('content') || '');
+            var s0 = mm ? parseFloat(mm[1]) : 1;
+            var iw = window.innerWidth, ih = window.innerHeight;
+            if (!iw || !ih || !(s0 > 0)) return;
+            var w = iw * s0, h = ih * s0;
+            var s = Math.min(MAX, Math.max(MIN, Math.min(w / DW, h / DH)));
             // Cap the scale at the fitted value. Android / HarmonyOS WebView does a
             // native "focus zoom" on <input> with font-size < 16px (sprite and
             // costume name inputs are 10px), which zooms the whole page back toward
