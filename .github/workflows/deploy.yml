@@ -20,6 +20,8 @@ jobs:
     - name: Register localized addon and Touchscreen extension category
       env:
         SITE_REPO: ${{ github.repository }}
+        # Override this single line to point at any other mirror.
+        ASSET_BASE: https://arepo5671.github.io/turbowarp-assets/assets/
       run: |
         python3 - <<'PY'
         import json, os, pathlib, re
@@ -191,6 +193,33 @@ jobs:
         if icon.exists():
             icon.unlink()
         assert (root / 'static/extensions/virtual-controls.js').exists(), 'static/extensions/virtual-controls.js missing'
+        # ---------- Part 1d: serve the built-in libraries from our own origin ----------
+        # The costume/sound/sprite/backdrop thumbnails and the assets fetched when
+        # a library item is picked are hard-coded to cdn.assets.scratch.mit.edu
+        # and assets.scratch.mit.edu. Those hosts are unreachable in mainland
+        # China, so the library renders as blank cards and picking one fails.
+        # Point both templates at the separate asset repository's GitHub Pages
+        # site, so nothing is copied into build/. Pages sends
+        # Access-Control-Allow-Origin: *, which scratch-storage needs, and has
+        # no jsDelivr-style package size cap that would bounce binary files
+        # back to raw.githubusercontent.com.
+        # Override ASSET_BASE in the workflow env to switch mirrors.
+        asset_base = os.environ.get('ASSET_BASE',
+            'https://' + owner + '.github.io/turbowarp-assets/assets/')
+        assert asset_base.endswith('/'), 'ASSET_BASE must end with /'
+        p = root / 'src/containers/library-item.jsx'
+        s = p.read_text()
+        new_url = '`' + asset_base + '${iconMd5}`'
+        old_url = '`https://cdn.assets.scratch.mit.edu/internalapi/asset/${iconMd5}/get/`'
+        assert old_url in s or new_url in s, 'library-item.jsx thumbnail URL not recognized'
+        p.write_text(s.replace(old_url, new_url, 1))
+        p = root / 'src/lib/storage.js'
+        s = p.read_text()
+        new_get = 'return `' + asset_base + '${asset.assetId}.${asset.dataFormat}`;'
+        old_get = 'return `${this.assetHost}/internalapi/asset/${asset.assetId}.${asset.dataFormat}/get/`;'
+        assert old_get in s or new_get in s, 'storage.js getAssetGetConfig not recognized'
+        p.write_text(s.replace(old_get, new_get, 1))
+        print(f'Library assets will be served from {asset_base}')
         print(f'Registered localized addon (pinned) + hide-flyout Category click + small stage default + Virtual Controls at {base}/extensions/')
         PY
     - run: npm install
@@ -265,13 +294,14 @@ jobs:
         meta = ('<meta name="viewport" content="width=device-width, initial-scale=' +
                 str(DEFAULT) + ', maximum-scale=' + str(DEFAULT) + ', user-scalable=no">')
 
+
         count = 0
         changed = 0
         for p in sorted((root / 'build').glob('*.html')):
             t = p.read_text()
             t2 = re.sub(r'<meta\s+name=["\']viewport["\'][^>]*>', '', t, flags=re.I)
             t2 = re.sub(r'<script id="tw-viewport-control">.*?</script>', '', t2, flags=re.S)
-            # Meta first, script second: the browser must never do a first
+                # Meta first, script second: the browser must never do a first
             # layout pass with the default 980px viewport.
             if '<head>' in t2:
                 t2 = t2.replace('<head>', '<head>' + meta + SCRIPT, 1)
