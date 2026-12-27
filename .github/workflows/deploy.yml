@@ -196,26 +196,94 @@ jobs:
         # a library item is picked are hard-coded to cdn.assets.scratch.mit.edu
         # and assets.scratch.mit.edu. Those hosts are unreachable in mainland
         # China, so the library renders as blank cards and picking one fails.
-        # Relative path, NOT an absolute URL: the same asset bundle then works
-        # online on Pages AND offline when the whole build/ folder is packaged
-        # into an APK (local HTTP server / file protocol / offline pack).
+        # Relative path for <img src> (main thread). The same asset bundle then
+        # works online on Pages AND offline when the whole build/ folder is
+        # packaged into an APK (local HTTP server / offline pack).
         asset_base = 'assets/'
+        page_origin = base.rstrip('/')
+        # One runtime switch, two bundles from ONE webpack build:
+        #   full bundle  -> no TW_ASSET_BASE, resolves assets/ against document.baseURI
+        #                  (same-origin local file on APK server / Pages)
+        #   light bundle -> HTML injects TW_ASSET_BASE pointing at the published
+        #                  Pages assets/, so it carries no local files at all.
         p = root / 'src/containers/library-item.jsx'
-        s = p.read_text()
-        new_url = '`' + asset_base + '${iconMd5}`'
-        old_url = '`https://cdn.assets.scratch.mit.edu/internalapi/asset/${iconMd5}/get/`'
-        assert old_url in s or new_url in s, 'library-item.jsx thumbnail URL not recognized'
-        p.write_text(s.replace(old_url, new_url, 1))
+        new_url = 'new URL(`' + asset_base + '${iconMd5}`, window.TW_ASSET_BASE || document.baseURI).href'
+        lines = p.read_text().split('\n')
+        i = next(j for j, l in enumerate(lines) if 'const iconURL = iconMd5 ?' in l)
+        m = re.match(r'^(\s*)(.*?)(\s*:\s*)$', lines[i + 1])
+        assert m, 'library-item.jsx thumbnail URL line not recognized'
+        lines[i + 1] = m.group(1) + new_url + m.group(3)
+        p.write_text('\n'.join(lines))
         p = root / 'src/lib/storage.js'
         s = p.read_text()
-        new_get = 'return `' + asset_base + '${asset.assetId}.${asset.dataFormat}`;'
-        old_get = 'return `${this.assetHost}/internalapi/asset/${asset.assetId}.${asset.dataFormat}/get/`;'
-        assert old_get in s or new_get in s, 'storage.js getAssetGetConfig not recognized'
-        p.write_text(s.replace(old_get, new_get, 1))
-        print(f'Library assets will be served from {asset_base}')
+        # Absolute URL mandatory: relative paths are invalid in blob: Web Workers
+        # (removed below). document.baseURI works on Pages AND on an APK local
+        # HTTP server without hard-coding a host; TW_ASSET_BASE overrides it for
+        # the lightweight online-only bundle.
+        new_get = 'return new URL(`' + asset_base + '${asset.assetId}.${asset.dataFormat}`, window.TW_ASSET_BASE || document.baseURI).href;'
+        lines = s.split('\n')
+        i = next(j for j, l in enumerate(lines) if 'getAssetGetConfig (asset) {' in l)
+        m = re.match(r'^(\s*)return .*;$', lines[i + 1])
+        assert m, 'storage.js getAssetGetConfig return line not recognized'
+        lines[i + 1] = m.group(1) + new_get
+        s = '\n'.join(lines)
+        # Local-first, web-fallback. WebHelper.load tries stores in registration
+        # order: store 1 is the same-origin (local) bundle, store 2 is the
+        # published Pages copy, used ONLY when the local file is missing (404 /
+        # 403 / 503 / network error). On Pages itself store 2 returns false and
+        # is skipped, so no duplicate request.
+        anchor = '            this.getAssetCreateConfig.bind(this)\n        );\n    }\n'
+        fallback_store = (
+            '            this.getAssetCreateConfig.bind(this)\n'
+            '        );\n'
+            '        this.addWebStore(\n'
+            '            [this.AssetType.ImageVector, this.AssetType.ImageBitmap, this.AssetType.Sound, this.AssetType.Font],\n'
+            '            this.getAssetFallbackConfig.bind(this)\n'
+            '        );\n'
+            '    }\n'
+        )
+        fb_method = (
+            '    getAssetFallbackConfig (asset) {\n'
+            "        if (window.TW_ASSET_BASE || document.baseURI.indexOf('" + page_origin + "') === 0) return false;\n"
+            '        return `' + page_origin + '/' + asset_base + '${asset.assetId}.${asset.dataFormat}`;\n'
+            '    }\n'
+        )
+        marker = '    setAssetHost (assetHost) {'
+        if 'getAssetFallbackConfig' not in s:
+            assert anchor in s, 'storage.js addOfficialScratchWebStores anchor not recognized'
+            assert marker in s, 'storage.js method anchor not recognized'
+            s = s.replace(anchor, fallback_store, 1).replace(marker, fb_method + marker, 1)
+        else:
+            old_cond = "        if (document.baseURI.indexOf('" + page_origin + "') === 0) return false;\n"
+            new_cond = "        if (window.TW_ASSET_BASE || document.baseURI.indexOf('" + page_origin + "') === 0) return false;\n"
+            s = s.replace(old_cond, new_cond, 1)
+            assert new_cond in s, 'getAssetFallbackConfig guard not converged'
+        p.write_text(s)
+        print(f'Library assets: local {asset_base} first, {page_origin}/{asset_base} as fallback; '
+              'lightweight bundle overrides via TW_ASSET_BASE')
         print(f'Registered localized addon (pinned) + hide-flyout Category click + small stage default + Virtual Controls at {base}/extensions/')
         PY
     - run: npm install
+    - name: Load library assets from the main thread, not a blob worker
+      run: |
+        python3 - <<'PY'
+        import pathlib
+
+        # scratch-storage's assetTool is a ProxyTool whose first tool is
+        # FetchWorkerTool (a blob: Web Worker). In WebToApp's local-server mode
+        # that worker's fetch of a same-origin asset fails, and saferFetch then
+        # retries twice with 0-5s + 5-10s sleeps before ProxyTool falls back to
+        # the main-thread FetchTool: picking a library item takes ~10s every time.
+        # Use the main-thread fetch directly; it is same-origin, so no CORS issues.
+        p = pathlib.Path('node_modules/@turbowarp/scratch-storage/src/ProxyTool.js')
+        assert p.is_file(), 'scratch-storage ProxyTool.js missing after npm install'
+        s = p.read_text()
+        old = 'tools = [new FetchWorkerTool(), new FetchTool()];'
+        new = 'tools = [new FetchTool()];'
+        assert old in s or new in s, 'ProxyTool.js tool list not recognized'
+        p.write_text(s.replace(old, new, 1))
+        print('Library assets now load via main-thread FetchTool (no worker retry chain)')
+        PY
     - run: NODE_ENV=production ROUTING_STYLE=hash npm run build
       env:
         NODE_OPTIONS: --max-old-space-size=4096
@@ -223,20 +291,20 @@ jobs:
       run: |
         cp build/index.html build/player.html
         cp build/editor.html build/index.html
-    - name: Copy bundled library assets into build/
+    - name: Ensure bundled library assets, then copy into build/
       run: |
         python3 - <<'PY'
-        import json, pathlib, shutil
+        import json, pathlib, shutil, urllib.request, concurrent.futures, time
 
         root = pathlib.Path('.')
         src = root / 'assets'
         out = root / 'build' / 'assets'
-        assert src.is_dir(), 'assets/ missing from the repository'
+        src.mkdir(exist_ok=True)
         out.mkdir(parents=True, exist_ok=True)
 
-        # The 1304 md5ext files are committed to THIS repository, so the build
-        # never downloads anything. Verify the bundle is complete against the
-        # library JSON files before copying it into the Pages artifact.
+        # The 1304 md5ext names come from THIS checkout, so no network is needed
+        # for the list itself. Only files actually missing from assets/ are fetched,
+        # by the (overseas) Actions runner, never by the user's browser.
         names = set()
         for f in sorted((root / 'src' / 'lib' / 'libraries').glob('*.json')):
             for item in json.loads(f.read_text()):
@@ -252,13 +320,45 @@ jobs:
 
         headers = {'.svg': (b'<svg', b'<?xml'), '.png': (b'\x89PNG',),
                    '.wav': (b'RIFF',)}
-        for n in names:
+
+        def ok(n):
             f = src / n
-            assert f.is_file() and f.stat().st_size > 8, f'missing or empty asset: {n}'
+            if not f.is_file() or f.stat().st_size < 8:
+                return False
             head = f.open('rb').read(4096)
-            assert any(h in head for h in headers.get('.' + n.rsplit('.', 1)[-1], ())), \
-                f'bad file header: {n}'
+            return any(h in head for h in headers.get('.' + n.rsplit('.', 1)[-1], ()))
+
+        todo = [n for n in names if not ok(n)]
+        print(f'{len(names)} library assets required, {len(todo)} missing')
+
+        HOSTS = ('https://cdn.assets.scratch.mit.edu/internalapi/asset/',
+                 'https://assets.scratch.mit.edu/internalapi/asset/')
+        HDR = {'User-Agent': 'Mozilla/5.0 (compatible; TurboWarp library mirror)'}
+
+        def fetch(n):
+            for attempt in range(3):
+                for host in HOSTS:
+                    try:
+                        req = urllib.request.Request(host + n + '/get/', headers=HDR)
+                        with urllib.request.urlopen(req, timeout=25) as r:
+                            data = r.read()
+                        if data and len(data) >= 8:
+                            (src / n).write_bytes(data)
+                            if ok(n):
+                                return None
+                    except Exception:
+                        pass
+                time.sleep(0.5 * (attempt + 1))
+            return n
+
+        if todo:
+            with concurrent.futures.ThreadPoolExecutor(max_workers=16) as ex:
+                failed = [x for x in ex.map(fetch, todo) if x]
+            if failed:
+                raise SystemExit(f'failed to fetch {len(failed)} assets, e.g. {failed[:5]}')
+
         for n in names:
+            assert ok(n), f'bad asset: {n}'
             shutil.copy2(src / n, out / n)
         files = list(out.iterdir())
         assert len(files) == len(names), f'expected {len(names)}, got {len(files)}'
@@ -352,6 +452,53 @@ jobs:
         assert count > 0, 'no html files in build/'
         print(f'Auto-fit protected viewport scale present in {count} html files ({changed} rewritten)')
         PY
+    - name: Split lightweight bundle (no local assets)
+      env:
+        SITE_REPO: ${{ github.repository }}
+      run: |
+        python3 - <<'PY'
+        import json, os, pathlib, re, shutil
+
+        owner, repo = os.environ.get('SITE_REPO', 'arepo5671/turbowarp-touch').split('/')
+        # TW_ASSET_BASE is a URL BASE for new URL('assets/<md5ext>', base).
+        # It must be the site root WITH a trailing slash, NOT the assets/
+        # directory itself, or the relative path would become assets/assets/<...>.
+        page_base = f'https://{owner}.github.io/{repo}/'
+
+        root = pathlib.Path('.')
+        full = root / 'build'
+        light = root / 'build-light'
+        if light.exists():
+            shutil.rmtree(light)
+        shutil.copytree(full, light)
+
+        bundled = light / 'assets'
+        assert bundled.is_dir(), 'build/assets/ missing from full bundle'
+        n_assets = len(list(bundled.iterdir()))
+        shutil.rmtree(bundled)
+
+        # Same compiled JS as the full bundle; only this one line differs, so the
+        # lightweight build reads its assets from the published Pages copy.
+        tag = '<script>window.TW_ASSET_BASE=' + json.dumps(page_base) + ';</script>'
+        count = 0
+        for p in sorted(light.glob('*.html')):
+            t = p.read_text()
+            t = re.sub(r'<script>window\.TW_ASSET_BASE=.*?</script>', '', t)
+            if '<head>' in t:
+                t = t.replace('<head>', '<head>' + tag, 1)
+            else:
+                t = tag + t
+            p.write_text(t)
+            assert t.count('window.TW_ASSET_BASE=') == 1, f'{p.name}: TW_ASSET_BASE not unique'
+            count += 1
+        assert count > 0, 'no html files in build-light/'
+        assert not (light / 'assets').exists(), 'lightweight bundle still has assets/'
+
+        def size(d):
+            return sum(f.stat().st_size for f in d.rglob('*') if f.is_file()) / 1048576
+        print(f'Full  : {n_assets} assets, {size(full):.1f} MiB  -> scratch-gui-build')
+        print(f'Light : 0 assets, {size(light):.1f} MiB, {count} html injected -> scratch-gui-build-light')
+        PY
     - uses: actions/configure-pages@v4
     - uses: actions/upload-pages-artifact@v3
       with:
@@ -360,6 +507,10 @@ jobs:
       with:
         name: scratch-gui-build
         path: build/
+    - uses: actions/upload-artifact@v4
+      with:
+        name: scratch-gui-build-light
+        path: build-light/
   deploy:
     needs: build
     runs-on: ubuntu-latest
