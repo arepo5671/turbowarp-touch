@@ -1,0 +1,111 @@
+name: Mirror Scratch library assets
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+  schedule:
+    - cron: '17 4 1 * *'   # monthly sanity check; no-op when nothing changed
+
+permissions:
+  contents: write
+
+concurrency:
+  group: asset-mirror
+  cancel-in-progress: false
+
+jobs:
+  mirror:
+    runs-on: ubuntu-latest
+    steps:
+    - uses: actions/checkout@v4
+    - name: Fetch library asset list
+      run: |
+        python3 - <<'PY'
+        import json, pathlib, urllib.request
+
+        out = pathlib.Path('assets')
+        out.mkdir(exist_ok=True)
+        libs = ['sprites', 'costumes', 'sounds', 'backdrops']
+        base = 'https://raw.githubusercontent.com/TurboWarp/scratch-gui/develop/src/lib/libraries/'
+        names = set()
+        for lib in libs:
+            req = urllib.request.Request(base + lib + '.json',
+                headers={'User-Agent': 'Mozilla/5.0 (asset mirror)'})
+            with urllib.request.urlopen(req, timeout=60) as r:
+                items = json.loads(r.read())
+            for item in items:
+                for key in ('costumes', 'sounds'):
+                    for c in item.get(key) or []:
+                        if c.get('md5ext'):
+                            names.add(c['md5ext'])
+                for key in ('md5ext', 'baseLayerMD5'):
+                    if item.get(key):
+                        names.add(item[key])
+            print(f'  {lib}.json: {len(items)} entries')
+        names = sorted(names)
+        assert 1000 < len(names) < 3000, f'unexpected asset count: {len(names)}'
+        pathlib.Path('asset-list.txt').write_text('\n'.join(names) + '\n')
+        print(f'{len(names)} unique assets required')
+        PY
+    - name: Download missing assets
+      run: |
+        python3 - <<'PY'
+        import pathlib, urllib.request, concurrent.futures, time
+
+        out = pathlib.Path('assets')
+        names = pathlib.Path('asset-list.txt').read_text().split()
+        todo = [n for n in names if not (out / n).exists() or (out / n).stat().st_size == 0]
+        print(f'{len(names)} required, {len(todo)} to download')
+
+        HOSTS = ('https://cdn.assets.scratch.mit.edu/internalapi/asset/',
+                 'https://assets.scratch.mit.edu/internalapi/asset/')
+        HEADERS = {'User-Agent': 'Mozilla/5.0 (compatible; Scratch library mirror)'}
+
+        def valid(n, data):
+            if not data or len(data) < 8:
+                return False
+            if n.endswith('.svg'):
+                return b'<svg' in data[:4096] or data.lstrip().startswith(b'<?xml')
+            if n.endswith('.png'):
+                return data.startswith(b'\x89PNG')
+            if n.endswith('.wav'):
+                return data.startswith(b'RIFF')
+            return True
+
+        def fetch(n):
+            for attempt in range(3):
+                for host in HOSTS:
+                    try:
+                        req = urllib.request.Request(host + n + '/get/', headers=HEADERS)
+                        with urllib.request.urlopen(req, timeout=25) as r:
+                            data = r.read()
+                        if valid(n, data):
+                            (out / n).write_bytes(data)
+                            return None
+                    except Exception:
+                        pass
+                time.sleep(0.5 * (attempt + 1))
+            return n
+
+        if todo:
+            with concurrent.futures.ThreadPoolExecutor(max_workers=16) as ex:
+                failed = [x for x in ex.map(fetch, todo) if x]
+            if failed:
+                raise SystemExit(f'failed to mirror {len(failed)} assets, e.g. {failed[:5]}')
+
+        files = list(out.iterdir())
+        assert len(files) == len(names), f'expected {len(names)} files, got {len(files)}'
+        print(f'Mirrored {len(files)} assets, '
+              f'{sum(f.stat().st_size for f in files) / 1048576:.1f} MiB')
+        PY
+    - name: Commit if changed
+      run: |
+        git config user.name 'asset-mirror-bot'
+        git config user.email 'asset-mirror-bot@users.noreply.github.com'
+        git add assets/
+        if git diff --cached --quiet; then
+          echo 'No new assets, nothing to commit.'
+        else
+          git commit -m 'Mirror Scratch library assets'
+          git push
+        fi

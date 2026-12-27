@@ -196,10 +196,10 @@ jobs:
         # a library item is picked are hard-coded to cdn.assets.scratch.mit.edu
         # and assets.scratch.mit.edu. Those hosts are unreachable in mainland
         # China, so the library renders as blank cards and picking one fails.
-        # Point both templates at /assets/ on this GitHub Pages site. The files
-        # are mirrored into build/assets/ after `npm run build`; same origin
-        # means scratch-storage needs no CORS header at all.
-        asset_base = base + '/assets/'
+        # Relative path, NOT an absolute URL: the same asset bundle then works
+        # online on Pages AND offline when the whole build/ folder is packaged
+        # into an APK (local HTTP server / file protocol / offline pack).
+        asset_base = 'assets/'
         p = root / 'src/containers/library-item.jsx'
         s = p.read_text()
         new_url = '`' + asset_base + '${iconMd5}`'
@@ -223,23 +223,20 @@ jobs:
       run: |
         cp build/index.html build/player.html
         cp build/editor.html build/index.html
-    - name: Restore mirrored library assets cache
-      uses: actions/cache@v4
-      with:
-        path: build/assets/
-        key: tw-library-assets-v1
-    - name: Mirror built-in library assets from Scratch CDN
+    - name: Copy bundled library assets into build/
       run: |
         python3 - <<'PY'
-        import json, pathlib, urllib.request, concurrent.futures, time
+        import json, pathlib, shutil
 
         root = pathlib.Path('.')
+        src = root / 'assets'
         out = root / 'build' / 'assets'
+        assert src.is_dir(), 'assets/ missing from the repository'
         out.mkdir(parents=True, exist_ok=True)
 
-        # Every md5ext referenced by the four library JSON files. These are the
-        # only assets the built-in costume/sound/sprite/backdrop pickers need,
-        # and their names are content hashes, so the set never changes.
+        # The 1304 md5ext files are committed to THIS repository, so the build
+        # never downloads anything. Verify the bundle is complete against the
+        # library JSON files before copying it into the Pages artifact.
         names = set()
         for f in sorted((root / 'src' / 'lib' / 'libraries').glob('*.json')):
             for item in json.loads(f.read_text()):
@@ -252,51 +249,21 @@ jobs:
                         names.add(item[key])
         names = sorted(names)
         assert 1000 < len(names) < 3000, f'unexpected asset count: {len(names)}'
-        print(f'{len(names)} library assets required')
 
-        todo = [n for n in names if not (out / n).exists() or (out / n).stat().st_size == 0]
-        print(f'{len(todo)} to download ({len(names) - len(todo)} already cached)')
-
-        HOSTS = ('https://cdn.assets.scratch.mit.edu/internalapi/asset/',
-                 'https://assets.scratch.mit.edu/internalapi/asset/')
-        HEADERS = {'User-Agent': 'Mozilla/5.0 (compatible; TurboWarp library mirror)'}
-
-        def valid(n, data):
-            if not data or len(data) < 8:
-                return False
-            if n.endswith('.svg'):
-                return b'<svg' in data[:4096] or data.lstrip().startswith(b'<?xml')
-            if n.endswith('.png'):
-                return data.startswith(b'\x89PNG')
-            if n.endswith('.wav'):
-                return data.startswith(b'RIFF')
-            return True
-
-        def fetch(n):
-            for attempt in range(3):
-                for host in HOSTS:
-                    try:
-                        req = urllib.request.Request(host + n + '/get/', headers=HEADERS)
-                        with urllib.request.urlopen(req, timeout=20) as r:
-                            data = r.read()
-                        if valid(n, data):
-                            (out / n).write_bytes(data)
-                            return None
-                    except Exception:
-                        pass
-                time.sleep(0.5 * (attempt + 1))
-            return n
-
-        if todo:
-            with concurrent.futures.ThreadPoolExecutor(max_workers=16) as ex:
-                failed = [x for x in ex.map(fetch, todo) if x]
-            if failed:
-                raise SystemExit(f'failed to mirror {len(failed)} assets, e.g. {failed[:5]}')
-
+        headers = {'.svg': (b'<svg', b'<?xml'), '.png': (b'\x89PNG',),
+                   '.wav': (b'RIFF',)}
+        for n in names:
+            f = src / n
+            assert f.is_file() and f.stat().st_size > 8, f'missing or empty asset: {n}'
+            head = f.open('rb').read(4096)
+            assert any(h in head for h in headers.get('.' + n.rsplit('.', 1)[-1], ())), \
+                f'bad file header: {n}'
+        for n in names:
+            shutil.copy2(src / n, out / n)
         files = list(out.iterdir())
-        size = sum(f.stat().st_size for f in files)
-        assert len(files) == len(names), f'expected {len(names)} files, got {len(files)}'
-        print(f'Mirrored {len(files)} assets, {size / 1048576:.1f} MiB, into build/assets/')
+        assert len(files) == len(names), f'expected {len(names)}, got {len(files)}'
+        print(f'Bundled {len(files)} assets, '
+              f'{sum(f.stat().st_size for f in files) / 1048576:.1f} MiB, into build/assets/')
         PY
     - name: Set auto-fit mobile viewport scale (native scaling, protected)
       run: |
