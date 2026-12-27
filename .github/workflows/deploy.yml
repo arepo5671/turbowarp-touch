@@ -20,8 +20,6 @@ jobs:
     - name: Register localized addon and Touchscreen extension category
       env:
         SITE_REPO: ${{ github.repository }}
-        # Override this single line to point at any other mirror.
-        ASSET_BASE: https://arepo5671.github.io/turbowarp-assets/assets/
       run: |
         python3 - <<'PY'
         import json, os, pathlib, re
@@ -198,15 +196,10 @@ jobs:
         # a library item is picked are hard-coded to cdn.assets.scratch.mit.edu
         # and assets.scratch.mit.edu. Those hosts are unreachable in mainland
         # China, so the library renders as blank cards and picking one fails.
-        # Point both templates at the separate asset repository's GitHub Pages
-        # site, so nothing is copied into build/. Pages sends
-        # Access-Control-Allow-Origin: *, which scratch-storage needs, and has
-        # no jsDelivr-style package size cap that would bounce binary files
-        # back to raw.githubusercontent.com.
-        # Override ASSET_BASE in the workflow env to switch mirrors.
-        asset_base = os.environ.get('ASSET_BASE',
-            'https://' + owner + '.github.io/turbowarp-assets/assets/')
-        assert asset_base.endswith('/'), 'ASSET_BASE must end with /'
+        # Point both templates at /assets/ on this GitHub Pages site. The files
+        # are mirrored into build/assets/ after `npm run build`; same origin
+        # means scratch-storage needs no CORS header at all.
+        asset_base = base + '/assets/'
         p = root / 'src/containers/library-item.jsx'
         s = p.read_text()
         new_url = '`' + asset_base + '${iconMd5}`'
@@ -230,6 +223,81 @@ jobs:
       run: |
         cp build/index.html build/player.html
         cp build/editor.html build/index.html
+    - name: Restore mirrored library assets cache
+      uses: actions/cache@v4
+      with:
+        path: build/assets/
+        key: tw-library-assets-v1
+    - name: Mirror built-in library assets from Scratch CDN
+      run: |
+        python3 - <<'PY'
+        import json, pathlib, urllib.request, concurrent.futures, time
+
+        root = pathlib.Path('.')
+        out = root / 'build' / 'assets'
+        out.mkdir(parents=True, exist_ok=True)
+
+        # Every md5ext referenced by the four library JSON files. These are the
+        # only assets the built-in costume/sound/sprite/backdrop pickers need,
+        # and their names are content hashes, so the set never changes.
+        names = set()
+        for f in sorted((root / 'src' / 'lib' / 'libraries').glob('*.json')):
+            for item in json.loads(f.read_text()):
+                for key in ('costumes', 'sounds'):
+                    for c in item.get(key) or []:
+                        if c.get('md5ext'):
+                            names.add(c['md5ext'])
+                for key in ('md5ext', 'baseLayerMD5'):
+                    if item.get(key):
+                        names.add(item[key])
+        names = sorted(names)
+        assert 1000 < len(names) < 3000, f'unexpected asset count: {len(names)}'
+        print(f'{len(names)} library assets required')
+
+        todo = [n for n in names if not (out / n).exists() or (out / n).stat().st_size == 0]
+        print(f'{len(todo)} to download ({len(names) - len(todo)} already cached)')
+
+        HOSTS = ('https://cdn.assets.scratch.mit.edu/internalapi/asset/',
+                 'https://assets.scratch.mit.edu/internalapi/asset/')
+        HEADERS = {'User-Agent': 'Mozilla/5.0 (compatible; TurboWarp library mirror)'}
+
+        def valid(n, data):
+            if not data or len(data) < 8:
+                return False
+            if n.endswith('.svg'):
+                return b'<svg' in data[:4096] or data.lstrip().startswith(b'<?xml')
+            if n.endswith('.png'):
+                return data.startswith(b'\x89PNG')
+            if n.endswith('.wav'):
+                return data.startswith(b'RIFF')
+            return True
+
+        def fetch(n):
+            for attempt in range(3):
+                for host in HOSTS:
+                    try:
+                        req = urllib.request.Request(host + n + '/get/', headers=HEADERS)
+                        with urllib.request.urlopen(req, timeout=20) as r:
+                            data = r.read()
+                        if valid(n, data):
+                            (out / n).write_bytes(data)
+                            return None
+                    except Exception:
+                        pass
+                time.sleep(0.5 * (attempt + 1))
+            return n
+
+        if todo:
+            with concurrent.futures.ThreadPoolExecutor(max_workers=16) as ex:
+                failed = [x for x in ex.map(fetch, todo) if x]
+            if failed:
+                raise SystemExit(f'failed to mirror {len(failed)} assets, e.g. {failed[:5]}')
+
+        files = list(out.iterdir())
+        size = sum(f.stat().st_size for f in files)
+        assert len(files) == len(names), f'expected {len(names)} files, got {len(files)}'
+        print(f'Mirrored {len(files)} assets, {size / 1048576:.1f} MiB, into build/assets/')
+        PY
     - name: Set auto-fit mobile viewport scale (native scaling, protected)
       run: |
         python3 - <<'PY'
