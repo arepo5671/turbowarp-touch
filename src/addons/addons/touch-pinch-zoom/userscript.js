@@ -357,6 +357,7 @@ export default function (api) {
 
   function blockSinglePointer (e) {
     if (!BLOCK_SINGLE_POINTER) return;
+    if (addonDisabled() && !draining) return;
     if (!active && !draining && Date.now() >= suppressUntil) return;
     if (e.__twSynthetic) return;
     e.preventDefault();
@@ -369,18 +370,34 @@ export default function (api) {
     else e.stopPropagation();
   }
 
+  function addonDisabled () {
+    return api.addon.self.disabled;
+  }
+
+  api.addon.self.addEventListener('disabled', function () {
+    if (pendingStart) flushPendingStart();
+    if (active || draining) draining = true;
+    reset(false);
+    pressModsUp();
+  });
+
   document.addEventListener('touchstart', function (e) {
     if (e.__twSynthetic) return;
     patchHitTests();
 
-    // Three fingers = a system gesture. The addon simply steps out: drop its
-    // own pinch state and let every event reach the page untouched. No latch,
-    // no swallowing, no synthetic cleanup -- the WebView input sequence stays
-    // paired, so nothing can freeze or linger into the next gesture.
+    if (addonDisabled()) {
+      if (draining) stopEvent(e);
+      return;
+    }
+
+    // The first two contacts were intercepted for pinch. Keep consuming this
+    // sequence after a third contact arrives so the page never receives an
+    // unmatched touchstart or touchend.
     if (e.touches.length >= 3) {
       dropPendingStart();
-      draining = false;                       // reset() does not clear draining
       reset(false);
+      draining = true;
+      stopEvent(e);
       return;
     }
     if (draining) { stopEvent(e); return; }   // no new finger may leak through
@@ -414,6 +431,10 @@ export default function (api) {
 
   document.addEventListener('touchmove', function (e) {
     if (e.__twSynthetic) return;
+    if (addonDisabled()) {
+      if (draining) stopEvent(e);
+      return;
+    }
 
     if (pendingStart) {
       pendingMoves.push(snapshot(e));
@@ -427,7 +448,7 @@ export default function (api) {
       return;
     }
 
-    if (draining && e.touches.length < 2) { stopEvent(e); return; }
+    if (draining && (!active || e.touches.length !== 2)) { stopEvent(e); return; }
     // Exactly two contacts constitute a pinch/pan. One finger is drawing,
     // three is a system gesture: neither may produce a wheel.
     if (e.touches.length !== 2) return;
@@ -460,6 +481,7 @@ export default function (api) {
 
   function onEnd (e) {
     if (e.__twSynthetic) return;
+    if (addonDisabled() && !draining) return;
     // A tap replays synthetic touch events in commitTap(); keep the locked
     // modifiers down until that replay has reached paper.js.
     if (!pendingStart && (!e.touches || e.touches.length === 0)) pressModsUp();
@@ -474,6 +496,12 @@ export default function (api) {
 
     if (draining) {
       if (e.touches && e.touches.length > 0) { stopEvent(e); return; }
+      if (addonDisabled()) {
+        stopEvent(e);
+        draining = false;
+        reset(false);
+        return;
+      }
       if (Math.abs(pendingDist) >= MIN_DELTA_PX) {
         var t = e.changedTouches && e.changedTouches[0];
         if (t) dispatchZoom(t.clientX, t.clientY, t.screenX, t.screenY);
