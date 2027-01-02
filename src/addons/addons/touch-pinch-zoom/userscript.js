@@ -38,6 +38,22 @@ export default function (api) {
   // touchend is swallowed (stuck drag), three-finger moves are mistaken for a
   // pinch, and a touchcancel with leftover touches leaves draining stuck.
   var ignoreMulti = false;
+  // Only the costume editor and the blocks workspace are zoomable. In stage
+  // fullscreen the blocks DOM is still in the document (hidden or moved), and
+  // the old handlers treated any two fingers anywhere as a pinch: the wheel
+  // then fell through to .blocklyWorkspace > rect and zoomed the CODE area
+  // while the user was pinching the STAGE. armed latches on the first finger.
+  var armed = false;
+
+  function inBlocksArea (el) {
+    return !!(el && typeof el.closest === 'function' &&
+      (el.closest('.blocklyWorkspace') || el.closest('.blocklySvg') ||
+       el.closest('.injectionDiv')));
+  }
+
+  function isZoomArea (el) {
+    return inPaintEditor(el) || inBlocksArea(el);
+  }
 
 
   function dist (a, b) {
@@ -262,8 +278,12 @@ export default function (api) {
     var ev = makeWheel(x, y, sx, sy, -GAIN * pendingDist);
     pendingDist = 0;
     var target = pickTarget(x, y);
+    // Never send a zoom wheel outside the two zoomable areas. In particular,
+    // the fallback below must not fire from a stage-fullscreen pinch: the
+    // hidden blocks rect would still receive the wheel and zoom the code area.
+    if (!isZoomArea(target) && !isPaintCanvas(target)) return false;
     if (target) target.dispatchEvent(ev);
-    if (!ev.defaultPrevented && document.querySelector) {
+    if (inBlocksArea(target) && !ev.defaultPrevented && document.querySelector) {
       var bg = document.querySelector('.blocklySvg .blocklyWorkspace > rect') ||
         document.querySelector('.blocklyWorkspace > rect');
       if (bg && bg !== target) {
@@ -324,6 +344,7 @@ export default function (api) {
     lastCenter = null;
     pendingPanX = 0; pendingPanY = 0;
     firstTouch = null;
+    armed = false;
   }
 
   // When the first finger was not on the costume canvas, dispatch a synthetic
@@ -378,6 +399,10 @@ export default function (api) {
     }
     if (draining) { stopEvent(e); return; }   // no new finger may leak through
     if (e.touches.length === 1) {
+      // Latch the zoomable area on the first finger. Stage / menus / the
+      // fullscreen player must pass through untouched.
+      armed = isZoomArea(e.target);
+      if (!armed) return;
       if (inPaintEditor(e.target)) pressModsDown();
       firstTouch = {clientX: e.touches[0].clientX, clientY: e.touches[0].clientY};
       if (GUARD_PAINT_START && isPaintCanvas(e.target) && e.cancelable &&
@@ -392,7 +417,9 @@ export default function (api) {
       return;                                 // single finger passes through
     }
 
-    // Second finger down = zoom mode
+    // Second finger down = zoom mode, but only when the contact started in a
+    // zoomable area. Otherwise let the whole gesture reach the page as-is.
+    if (!armed && !isZoomArea(e.target)) return;
     var guarded = !!pendingStart;             // was the start held by the guard?
     dropPendingStart();                       // discard the held start, no replay
     draining = true;
@@ -423,6 +450,7 @@ export default function (api) {
 
     if (draining && e.touches.length < 2) { stopEvent(e); return; }
     if (e.touches.length < 2) return;
+    if (!active && !armed) return;            // not a zoomable area
     if (e.cancelable) e.preventDefault();
     if (BLOCK_SINGLE_POINTER) stopEvent(e);
 
