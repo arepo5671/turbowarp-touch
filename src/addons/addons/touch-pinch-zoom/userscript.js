@@ -15,8 +15,6 @@ export default function (api) {
   var MIN_DELTA_PX = 1;           // ignore jitter below this distance
   var MIN_INTERVAL_MS = 16;       // throttle to ~one frame to avoid Blockly reflow
   var CLICK_SUPPRESS_MS = 300;    // suppress synthetic mouse events after the gesture
-  var MULTI_IGNORE_MS = 1200;     // hard timeout for the 3-finger latch (self-heal)
-  var NATIVE_CLEAR_MS = 250;      // throttle for the synthetic touchcancel cleanup
 
   var active = false;             // a two-finger gesture is in progress
   var lastDist = 0;
@@ -34,23 +32,11 @@ export default function (api) {
   // Draining state: from the second finger down until no finger remains.
   // All remaining single-finger touch events are blocked in the capture phase.
   var draining = false;
-  // A third finger is a system gesture (three-finger tap / screenshot /
-  // accessibility zoom). We only drop OUR OWN pinch/pan state; the touch
-  // events themselves must reach the page. Swallowing a whole 3-finger group
-  // in the capture phase breaks Android System WebView's input sequence: the
-  // native side keeps waiting for a gesture JS never finishes, so the app
-  // freezes (and stays frozen across addon toggles, because the underlying
-  // drag state was never cleared). A timeout releases the latch even when the
-  // browser drops the final touchend.
-  var ignoreMulti = false;
-  var multiTimer = null;
-  var lastNativeClear = 0;
-  // In stage fullscreen the blocks DOM is still in the document (hidden or
-  // moved), so a pinch anywhere could once send its wheel to the CODE area's
-  // .blocklyWorkspace > rect. That is fixed at dispatch time below (only the
-  // costume editor and the blocks workspace may receive zoom wheels); the
-  // touch handlers themselves stay permissive so normal pinch always works.
 
+
+  // Only the costume editor and the blocks workspace may receive zoom wheels.
+  // In stage fullscreen the blocks DOM is still in the document, so an
+  // unrestricted fallback would zoom the code area while pinching the stage.
   function inBlocksArea (el) {
     return !!(el && typeof el.closest === 'function' &&
       (el.closest('.blocklyWorkspace') || el.closest('.blocklySvg') ||
@@ -60,7 +46,6 @@ export default function (api) {
   function isZoomArea (el) {
     return inPaintEditor(el) || inBlocksArea(el);
   }
-
 
   function dist (a, b) {
     var dx = a.clientX - b.clientX;
@@ -284,9 +269,6 @@ export default function (api) {
     var ev = makeWheel(x, y, sx, sy, -GAIN * pendingDist);
     pendingDist = 0;
     var target = pickTarget(x, y);
-    // Never send a zoom wheel outside the two zoomable areas. In particular,
-    // the fallback below must not fire from a stage-fullscreen pinch: the
-    // hidden blocks rect would still receive the wheel and zoom the code area.
     if (!isZoomArea(target) && !isPaintCanvas(target)) return false;
     if (target) target.dispatchEvent(ev);
     if (inBlocksArea(target) && !ev.defaultPrevented && document.querySelector) {
@@ -387,87 +369,20 @@ export default function (api) {
     else e.stopPropagation();
   }
 
-  // Ask the page (paper.js / Blockly / the WebView input pipeline) to drop any
-  // drag left over from a half-finished touch group. This is the only way to
-  // recover when the addon was OFF during a 3-finger gesture: the native side
-  // kept an unpaired mouseDown, and simply enabling the addon cannot clear it.
-  function clearNativeGesture (point) {
-    var now = Date.now();
-    if (now - lastNativeClear < NATIVE_CLEAR_MS) return;
-    lastNativeClear = now;
-    if (!document.createEvent && typeof Event !== 'function') return;
-    try {
-      var ev = new Event('touchcancel', {bubbles: true, cancelable: true});
-      var p = point || {clientX: 0, clientY: 0};
-      var item = {
-        clientX: p.clientX, clientY: p.clientY,
-        pageX: p.pageX || p.clientX, pageY: p.pageY || p.clientY,
-        screenX: p.screenX || p.clientX, screenY: p.screenY || p.clientY
-      };
-      Object.defineProperty(ev, 'touches', {value: []});
-      Object.defineProperty(ev, 'targetTouches', {value: []});
-      Object.defineProperty(ev, 'changedTouches', {value: [item]});
-      Object.defineProperty(ev, '__twSynthetic', {value: true});
-      var el = (document.elementFromPoint && point &&
-                document.elementFromPoint(p.clientX, p.clientY)) ||
-               document.body || document.documentElement;
-      el.dispatchEvent(ev);
-    } catch (err) { /* best-effort cleanup must never throw into the handler */ }
-  }
-
-  function armMultiIgnore (point) {
-    if (multiTimer) { clearTimeout(multiTimer); multiTimer = null; }
-    ignoreMulti = true;
-    draining = false;                           // reset() does not clear draining
-    reset(false);                               // drop half-built pinch/pan only
-    suppressUntil = Math.max(suppressUntil, Date.now() + CLICK_SUPPRESS_MS);
-    multiTimer = setTimeout(function () {
-      multiTimer = null;
-      releaseMultiIgnore(point);
-    }, MULTI_IGNORE_MS);
-  }
-
-  // The latch must end the instant the contact count drops below three.
-  // Keeping it alive for the full timeout swallows the user's next pinch
-  // (they normally try it right after the 3-finger tap), which looks exactly
-  // like "pinch zoom stopped working". The timeout is only a dead-man's
-  // fallback for the case where WebView sends no further event at all.
-  function multiContactGone (e) {
-    if (!ignoreMulti) return false;
-    var remaining = (e.touches && e.touches.length) || 0;
-    if (remaining >= 3) return false;
-    releaseMultiIgnore(e.changedTouches && e.changedTouches[0]);
-    return true;
-  }
-
-  function releaseMultiIgnore (point) {
-    if (multiTimer) { clearTimeout(multiTimer); multiTimer = null; }
-    ignoreMulti = false;
-    draining = false;
-    reset(true);
-    suppressUntil = Math.max(suppressUntil, Date.now() + CLICK_SUPPRESS_MS);
-    pressModsUp();
-    clearNativeGesture(point);
-  }
-
   document.addEventListener('touchstart', function (e) {
     if (e.__twSynthetic) return;
     patchHitTests();
 
-    multiContactGone(e);                      // 3 fingers lifted -> resume immediately
+    // Three fingers = a system gesture. The addon simply steps out: drop its
+    // own pinch state and let every event reach the page untouched. No latch,
+    // no swallowing, no synthetic cleanup -- the WebView input sequence stays
+    // paired, so nothing can freeze or linger into the next gesture.
     if (e.touches.length >= 3) {
       dropPendingStart();
-      pressModsUp();
-      // Only arm once: a continuous 3-finger stream must not keep extending
-      // the latch forever. The timeout is the guaranteed exit.
-      if (!ignoreMulti) armMultiIgnore(e.touches[0] || firstTouch);
-      suppressUntil = Math.max(suppressUntil, Date.now() + CLICK_SUPPRESS_MS);
-      return;                                 // let the event reach the page
+      draining = false;                       // reset() does not clear draining
+      reset(false);
+      return;
     }
-    // ignoreMulti can still be true here only if multiContactGone found >=3
-    // remaining contacts on a touchstart with <3 (inconsistent WebView report).
-    // In that case stay passive but do not block the pinch bookkeeping.
-
     if (draining) { stopEvent(e); return; }   // no new finger may leak through
     if (e.touches.length === 1) {
       if (inPaintEditor(e.target)) pressModsDown();
@@ -499,8 +414,6 @@ export default function (api) {
 
   document.addEventListener('touchmove', function (e) {
     if (e.__twSynthetic) return;
-    if (multiContactGone(e)) return;   // contact count dropped: release, pass this move through
-    if (ignoreMulti) return;   // never treat 3-finger moves as a pinch; let them through
 
     if (pendingStart) {
       pendingMoves.push(snapshot(e));
@@ -515,7 +428,9 @@ export default function (api) {
     }
 
     if (draining && e.touches.length < 2) { stopEvent(e); return; }
-    if (e.touches.length < 2) return;
+    // Exactly two contacts constitute a pinch/pan. One finger is drawing,
+    // three is a system gesture: neither may produce a wheel.
+    if (e.touches.length !== 2) return;
     if (e.cancelable) e.preventDefault();
     if (BLOCK_SINGLE_POINTER) stopEvent(e);
 
@@ -545,31 +460,6 @@ export default function (api) {
 
   function onEnd (e) {
     if (e.__twSynthetic) return;
-
-    // Three-or-more fingers: keep the event flowing to the page so the WebView
-    // input sequence stays paired. Release the latch as soon as the contact
-    // count drops below three (or on touchcancel, when the system took over),
-    // so the very next pinch works. If WebView drops the final events entirely,
-    // armMultiIgnore's timeout is the guaranteed exit.
-    if (ignoreMulti) {
-      if (e.type === 'touchcancel') {
-        releaseMultiIgnore(e.changedTouches && e.changedTouches[0]);
-      } else {
-        multiContactGone(e);
-      }
-      return;
-    }
-    // A system gesture can cancel a two-finger contact without any touchend.
-    // Clear draining here too, otherwise all later touchstarts are swallowed.
-    if (draining && e.type === 'touchcancel') {
-      stopEvent(e);
-      draining = false;
-      reset(true);
-      suppressUntil = Math.max(suppressUntil, Date.now() + CLICK_SUPPRESS_MS);
-      pressModsUp();
-      return;
-    }
-
     // A tap replays synthetic touch events in commitTap(); keep the locked
     // modifiers down until that replay has reached paper.js.
     if (!pendingStart && (!e.touches || e.touches.length === 0)) pressModsUp();
@@ -882,10 +772,5 @@ export default function (api) {
   }
   if (document.body || document.documentElement) startKeybarObserver();
   else document.addEventListener('DOMContentLoaded', startKeybarObserver, {once: true});
-
-  // Enabling the addon after a 3-finger gesture happened while it was OFF:
-  // clear the unpaired drag the page/WebView is still holding, once, on the
-  // next tick. Harmless when there is nothing to clear (throttled + synthetic).
-  setTimeout(function () { clearNativeGesture(null); }, 0);
 
 };
