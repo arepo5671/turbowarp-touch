@@ -32,6 +32,12 @@ export default function (api) {
   // Draining state: from the second finger down until no finger remains.
   // All remaining single-finger touch events are blocked in the capture phase.
   var draining = false;
+  // A third finger is a system gesture (three-finger tap / screenshot /
+  // accessibility zoom). Ignore the whole contact group until every finger is
+  // up. Without this latch the third touchstart leaks to paper.js while its
+  // touchend is swallowed (stuck drag), three-finger moves are mistaken for a
+  // pinch, and a touchcancel with leftover touches leaves draining stuck.
+  var ignoreMulti = false;
 
 
   function dist (a, b) {
@@ -359,12 +365,18 @@ export default function (api) {
     if (e.__twSynthetic) return;
     patchHitTests();
 
-    if (draining) { stopEvent(e); return; }   // no new finger may leak through
-    if (e.touches.length >= 3) {
+    if (ignoreMulti || e.touches.length >= 3) {
       dropPendingStart();
-      reset(false);                           // ignore three-finger system gestures
+      pressModsUp();
+      if (!ignoreMulti) {
+        ignoreMulti = true;
+        reset(false);                         // drop any half-built pinch/pan
+      }
+      suppressUntil = Math.max(suppressUntil, Date.now() + CLICK_SUPPRESS_MS);
+      stopEvent(e);                           // no finger may leak to paper.js
       return;
     }
+    if (draining) { stopEvent(e); return; }   // no new finger may leak through
     if (e.touches.length === 1) {
       if (inPaintEditor(e.target)) pressModsDown();
       firstTouch = {clientX: e.touches[0].clientX, clientY: e.touches[0].clientY};
@@ -395,6 +407,7 @@ export default function (api) {
 
   document.addEventListener('touchmove', function (e) {
     if (e.__twSynthetic) return;
+    if (ignoreMulti) { stopEvent(e); return; }  // never treat 3-finger moves as a pinch
 
     if (pendingStart) {
       pendingMoves.push(snapshot(e));
@@ -439,6 +452,33 @@ export default function (api) {
 
   function onEnd (e) {
     if (e.__twSynthetic) return;
+
+    // Three-or-more fingers: swallow every remaining touch event, then clear
+    // the whole group in one go. A touchcancel means the system took over, so
+    // finish even if touches are not empty yet.
+    if (ignoreMulti) {
+      var groupDone = (e.type === 'touchcancel') || !e.touches || e.touches.length === 0;
+      stopEvent(e);
+      if (groupDone) {
+        ignoreMulti = false;
+        draining = false;
+        reset(true);
+        suppressUntil = Math.max(suppressUntil, Date.now() + CLICK_SUPPRESS_MS);
+        pressModsUp();
+      }
+      return;
+    }
+    // A system gesture can cancel a two-finger contact without any touchend.
+    // Clear draining here too, otherwise all later touchstarts are swallowed.
+    if (draining && e.type === 'touchcancel') {
+      stopEvent(e);
+      draining = false;
+      reset(true);
+      suppressUntil = Math.max(suppressUntil, Date.now() + CLICK_SUPPRESS_MS);
+      pressModsUp();
+      return;
+    }
+
     // A tap replays synthetic touch events in commitTap(); keep the locked
     // modifiers down until that replay has reached paper.js.
     if (!pendingStart && (!e.touches || e.touches.length === 0)) pressModsUp();
