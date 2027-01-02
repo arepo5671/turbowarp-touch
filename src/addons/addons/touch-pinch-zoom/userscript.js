@@ -15,6 +15,8 @@ export default function (api) {
   var MIN_DELTA_PX = 1;           // ignore jitter below this distance
   var MIN_INTERVAL_MS = 16;       // throttle to ~one frame to avoid Blockly reflow
   var CLICK_SUPPRESS_MS = 300;    // suppress synthetic mouse events after the gesture
+  var MULTI_IGNORE_MS = 1200;     // fallback if WebView drops the end of a multi-touch gesture
+  var NATIVE_CLEAR_MS = 250;      // throttle synthetic cleanup events
 
   var active = false;             // a two-finger gesture is in progress
   var lastDist = 0;
@@ -32,6 +34,11 @@ export default function (api) {
   // Draining state: from the second finger down until no finger remains.
   // All remaining single-finger touch events are blocked in the capture phase.
   var draining = false;
+  // Three-finger gestures are passed through; ignore them until every contact
+  // is gone so a remaining pair cannot accidentally restart a pinch.
+  var ignoreMulti = false;
+  var multiTimer = null;
+  var lastNativeClear = 0;
 
 
   // Only the costume editor and the blocks workspace may receive zoom wheels.
@@ -358,7 +365,7 @@ export default function (api) {
   function blockSinglePointer (e) {
     if (!BLOCK_SINGLE_POINTER) return;
     if (addonDisabled() && !draining) return;
-    if (!active && !draining && Date.now() >= suppressUntil) return;
+    if (!active && !draining && !ignoreMulti && Date.now() >= suppressUntil) return;
     if (e.__twSynthetic) return;
     e.preventDefault();
     e.stopPropagation();
@@ -374,30 +381,90 @@ export default function (api) {
     return api.addon.self.disabled;
   }
 
+  function clearNativeGesture (point, force) {
+    var now = Date.now();
+    if (!force && now - lastNativeClear < NATIVE_CLEAR_MS) return;
+    lastNativeClear = now;
+    var p = point || {clientX: 0, clientY: 0};
+    var target = (point && document.elementFromPoint &&
+      document.elementFromPoint(p.clientX, p.clientY)) ||
+      document.body || document.documentElement;
+    if (!target || !target.dispatchEvent) return;
+
+    var touch = {
+      clientX: p.clientX, clientY: p.clientY,
+      pageX: p.pageX || p.clientX, pageY: p.pageY || p.clientY,
+      screenX: p.screenX || p.clientX, screenY: p.screenY || p.clientY
+    };
+    try {
+      var cancel = new Event('touchcancel', {bubbles: true, cancelable: true});
+      Object.defineProperty(cancel, 'touches', {value: []});
+      Object.defineProperty(cancel, 'targetTouches', {value: []});
+      Object.defineProperty(cancel, 'changedTouches', {value: [touch]});
+      Object.defineProperty(cancel, '__twSynthetic', {value: true});
+      target.dispatchEvent(cancel);
+    } catch (err) { /* cleanup failure must not block the native gesture */ }
+
+    // A WebView may already have synthesized mouse input before the third
+    // contact arrived. Release any page-level drag as well as touch state.
+    try {
+      var up = document.createEvent('MouseEvents');
+      up.initMouseEvent('mouseup', true, true, window, 0,
+        touch.screenX, touch.screenY, touch.clientX, touch.clientY,
+        false, false, false, false, 0, null);
+      Object.defineProperty(up, '__twSynthetic', {value: true});
+      target.dispatchEvent(up);
+    } catch (err2) { /* cleanup failure must not block the native gesture */ }
+  }
+
+  function finishMultiTouch (point) {
+    if (multiTimer) {
+      clearTimeout(multiTimer);
+      multiTimer = null;
+    }
+    if (!ignoreMulti) return;
+    ignoreMulti = false;
+    draining = false;
+    reset(true);
+    suppressUntil = Math.max(suppressUntil, Date.now() + CLICK_SUPPRESS_MS);
+    pressModsUp();
+    clearNativeGesture(point);
+  }
+
   api.addon.self.addEventListener('disabled', function () {
     if (pendingStart) flushPendingStart();
-    if (active || draining) draining = true;
+    if (active || draining) clearNativeGesture(firstTouch);
+    finishMultiTouch(firstTouch);
+    draining = false;
     reset(false);
     pressModsUp();
+  });
+  api.addon.self.addEventListener('reenabled', function () {
+    setTimeout(function () { clearNativeGesture(null, true); }, 0);
   });
 
   document.addEventListener('touchstart', function (e) {
     if (e.__twSynthetic) return;
     patchHitTests();
 
-    if (addonDisabled()) {
-      if (draining) stopEvent(e);
-      return;
-    }
+    if (addonDisabled()) return;
+    if (ignoreMulti) return;
 
-    // The first two contacts were intercepted for pinch. Keep consuming this
-    // sequence after a third contact arrives so the page never receives an
-    // unmatched touchstart or touchend.
+    // A three-finger gesture belongs to the WebView/system. Do not prevent its
+    // event sequence: cancel any page-side state from the intercepted pinch,
+    // then let the native gesture finish normally.
     if (e.touches.length >= 3) {
+      var point = e.changedTouches && e.changedTouches[0];
+      var gesturePoint = firstTouch || point || e.touches[0];
       dropPendingStart();
       reset(false);
-      draining = true;
-      stopEvent(e);
+      draining = false;
+      ignoreMulti = true;
+      suppressUntil = Date.now() + CLICK_SUPPRESS_MS;
+      clearNativeGesture(gesturePoint);
+      multiTimer = setTimeout(function () {
+        finishMultiTouch(gesturePoint);
+      }, MULTI_IGNORE_MS);
       return;
     }
     if (draining) { stopEvent(e); return; }   // no new finger may leak through
@@ -431,10 +498,7 @@ export default function (api) {
 
   document.addEventListener('touchmove', function (e) {
     if (e.__twSynthetic) return;
-    if (addonDisabled()) {
-      if (draining) stopEvent(e);
-      return;
-    }
+    if (addonDisabled() || ignoreMulti) return;
 
     if (pendingStart) {
       pendingMoves.push(snapshot(e));
@@ -448,7 +512,7 @@ export default function (api) {
       return;
     }
 
-    if (draining && (!active || e.touches.length !== 2)) { stopEvent(e); return; }
+    if (draining && e.touches.length < 2) { stopEvent(e); return; }
     // Exactly two contacts constitute a pinch/pan. One finger is drawing,
     // three is a system gesture: neither may produce a wheel.
     if (e.touches.length !== 2) return;
@@ -481,6 +545,12 @@ export default function (api) {
 
   function onEnd (e) {
     if (e.__twSynthetic) return;
+    if (ignoreMulti) {
+      if (e.type === 'touchcancel' || !e.touches || e.touches.length === 0) {
+        finishMultiTouch(e.changedTouches && e.changedTouches[0]);
+      }
+      return;
+    }
     if (addonDisabled() && !draining) return;
     // A tap replays synthetic touch events in commitTap(); keep the locked
     // modifiers down until that replay has reached paper.js.
@@ -496,12 +566,6 @@ export default function (api) {
 
     if (draining) {
       if (e.touches && e.touches.length > 0) { stopEvent(e); return; }
-      if (addonDisabled()) {
-        stopEvent(e);
-        draining = false;
-        reset(false);
-        return;
-      }
       if (Math.abs(pendingDist) >= MIN_DELTA_PX) {
         var t = e.changedTouches && e.changedTouches[0];
         if (t) dispatchZoom(t.clientX, t.clientY, t.screenX, t.screenY);
@@ -800,5 +864,7 @@ export default function (api) {
   }
   if (document.body || document.documentElement) startKeybarObserver();
   else document.addEventListener('DOMContentLoaded', startKeybarObserver, {once: true});
+
+  setTimeout(function () { clearNativeGesture(null, true); }, 0);
 
 };
