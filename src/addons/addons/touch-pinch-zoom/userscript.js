@@ -418,12 +418,26 @@ export default function (api) {
   function armMultiIgnore (point) {
     if (multiTimer) { clearTimeout(multiTimer); multiTimer = null; }
     ignoreMulti = true;
+    draining = false;                           // reset() does not clear draining
     reset(false);                               // drop half-built pinch/pan only
     suppressUntil = Math.max(suppressUntil, Date.now() + CLICK_SUPPRESS_MS);
     multiTimer = setTimeout(function () {
       multiTimer = null;
       releaseMultiIgnore(point);
     }, MULTI_IGNORE_MS);
+  }
+
+  // The latch must end the instant the contact count drops below three.
+  // Keeping it alive for the full timeout swallows the user's next pinch
+  // (they normally try it right after the 3-finger tap), which looks exactly
+  // like "pinch zoom stopped working". The timeout is only a dead-man's
+  // fallback for the case where WebView sends no further event at all.
+  function multiContactGone (e) {
+    if (!ignoreMulti) return false;
+    var remaining = (e.touches && e.touches.length) || 0;
+    if (remaining >= 3) return false;
+    releaseMultiIgnore(e.changedTouches && e.changedTouches[0]);
+    return true;
   }
 
   function releaseMultiIgnore (point) {
@@ -440,7 +454,8 @@ export default function (api) {
     if (e.__twSynthetic) return;
     patchHitTests();
 
-    if (ignoreMulti || e.touches.length >= 3) {
+    multiContactGone(e);                      // 3 fingers lifted -> resume immediately
+    if (e.touches.length >= 3) {
       dropPendingStart();
       pressModsUp();
       // Only arm once: a continuous 3-finger stream must not keep extending
@@ -449,6 +464,10 @@ export default function (api) {
       suppressUntil = Math.max(suppressUntil, Date.now() + CLICK_SUPPRESS_MS);
       return;                                 // let the event reach the page
     }
+    // ignoreMulti can still be true here only if multiContactGone found >=3
+    // remaining contacts on a touchstart with <3 (inconsistent WebView report).
+    // In that case stay passive but do not block the pinch bookkeeping.
+
     if (draining) { stopEvent(e); return; }   // no new finger may leak through
     if (e.touches.length === 1) {
       if (inPaintEditor(e.target)) pressModsDown();
@@ -480,6 +499,7 @@ export default function (api) {
 
   document.addEventListener('touchmove', function (e) {
     if (e.__twSynthetic) return;
+    if (multiContactGone(e)) return;   // contact count dropped: release, pass this move through
     if (ignoreMulti) return;   // never treat 3-finger moves as a pinch; let them through
 
     if (pendingStart) {
@@ -527,13 +547,16 @@ export default function (api) {
     if (e.__twSynthetic) return;
 
     // Three-or-more fingers: keep the event flowing to the page so the WebView
-    // input sequence stays paired, and release our latch when the group ends.
-    // A touchcancel means the system took over, so finish even if touches are
-    // not empty yet. If the final touchend is dropped entirely, armMultiIgnore's
-    // timeout releases the latch anyway.
+    // input sequence stays paired. Release the latch as soon as the contact
+    // count drops below three (or on touchcancel, when the system took over),
+    // so the very next pinch works. If WebView drops the final events entirely,
+    // armMultiIgnore's timeout is the guaranteed exit.
     if (ignoreMulti) {
-      var groupDone = (e.type === 'touchcancel') || !e.touches || e.touches.length === 0;
-      if (groupDone) releaseMultiIgnore(e.changedTouches && e.changedTouches[0]);
+      if (e.type === 'touchcancel') {
+        releaseMultiIgnore(e.changedTouches && e.changedTouches[0]);
+      } else {
+        multiContactGone(e);
+      }
       return;
     }
     // A system gesture can cancel a two-finger contact without any touchend.
