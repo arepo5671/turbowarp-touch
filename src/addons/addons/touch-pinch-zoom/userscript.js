@@ -1,62 +1,33 @@
-/* TurboWarp addon userscript: two-finger pinch zoom AND two-finger canvas pan.
-   `api` is the addon public API. */
+/* TurboWarp addon userscript -- touch zoom, Gandi-style.
+
+   Principle (borrowed from Gandi's "mobile-code-batch-select"):
+   never take over the browser's input sequence. No capture-phase swallowing,
+   no preventDefault on touch, no stopImmediatePropagation, no synthetic
+   touch events, no latches, no timers, no "ignore multi" state machine.
+
+   The blocks workspace is zoomed by hooking Blockly's own WorkspaceDragger
+   and calling workspace.zoom() -- the host decides when a drag starts/ends.
+   The costume canvas is zoomed/panned by feeding scratch-paint's own wheel
+   handler, which already owns zoom bounds, scrollbars and selection boxes.
+
+   Exactly two contacts count. One finger draws, three fingers belong to the
+   system: in both cases the addon only resets a few numbers and lets every
+   event reach the page untouched, so a WebView input sequence can never be
+   left half-consumed. */
 export default function (api) {
   'use strict';
-  var GAIN = 2.0;                 // pinch sensitivity; edit this line to tune
-  var PAN_GAIN = 1.0;             // two-finger pan sensitivity; edit this line to tune
-  var HANDLE_HIT_SCREEN_PX = 22;  // selection-handle hit radius, in screen px
-  var BLOCK_SINGLE_POINTER = true;
-  var CANCEL_PENDING_STROKE = true;
-  var GUARD_PAINT_START = true;   // costume-canvas state machine, always on
 
-  var MOVE_TOLERANCE = 12;        // beyond this distance it is drawing, not a zoom candidate
+  var BLOCKS_ZOOM_GAIN = 0.02;    // Gandi: .01 * (dist - last) * 2
+  var PAINT_ZOOM_GAIN = 2.0;      // wheel deltaY per px of pinch distance
+  var PAINT_PAN_GAIN = 1.0;
+  var HANDLE_HIT_SCREEN_PX = 22;  // selection-handle hit radius, in screen px
   var PAINT_CANVAS_SELECTOR = '[class*="paint-editor"] canvas, [class*="scrollable-canvas"] canvas';
 
-  var MIN_DELTA_PX = 1;           // ignore jitter below this distance
-  var MIN_INTERVAL_MS = 16;       // throttle to ~one frame to avoid Blockly reflow
-  var CLICK_SUPPRESS_MS = 300;    // suppress synthetic mouse events after the gesture
-  var MULTI_IGNORE_MS = 1200;     // fallback if WebView drops the end of a multi-touch gesture
-  var NATIVE_CLEAR_MS = 250;      // throttle synthetic cleanup events
-
-  var active = false;             // a two-finger gesture is in progress
-  var lastDist = 0;
-  var pendingDist = 0;
-  var lastCenter = null;         // midpoint of the two fingers, for panning
-  var pendingPanX = 0, pendingPanY = 0;
-  var lastDispatch = 0;
-  var suppressUntil = 0;
-  var firstTouch = null;
-
-  // On the costume canvas a single-finger touchstart is held until one of
-  // "drag / second finger / lift" decides what it was. No time limit.
-  var pendingStart = null;
-  var pendingMoves = [];
-  // Draining state: from the second finger down until no finger remains.
-  // All remaining single-finger touch events are blocked in the capture phase.
-  var draining = false;
-  // Three-finger gestures are passed through; ignore them until every contact
-  // is gone so a remaining pair cannot accidentally restart a pinch.
-  var ignoreMulti = false;
-  var multiTimer = null;
-  var lastNativeClear = 0;
-
-
-  // Only the costume editor and the blocks workspace may receive zoom wheels.
-  // In stage fullscreen the blocks DOM is still in the document, so an
-  // unrestricted fallback would zoom the code area while pinching the stage.
-  function inBlocksArea (el) {
-    return !!(el && typeof el.closest === 'function' &&
-      (el.closest('.blocklyWorkspace') || el.closest('.blocklySvg') ||
-       el.closest('.injectionDiv')));
-  }
-
-  function isZoomArea (el) {
-    return inPaintEditor(el) || inBlocksArea(el);
-  }
+  var MIN_DELTA_PX = 1;
+  var MIN_INTERVAL_MS = 16;       // throttle to ~one frame
 
   function dist (a, b) {
-    var dx = a.clientX - b.clientX;
-    var dy = a.clientY - b.clientY;
+    var dx = a.clientX - b.clientX, dy = a.clientY - b.clientY;
     return Math.sqrt(dx * dx + dy * dy);
   }
 
@@ -79,18 +50,11 @@ export default function (api) {
     return (isFinite(s) && s > 0) ? s : 1;
   }
 
+  // ---- scratch-paint hit-test patch (unchanged) --------------------------
   // scratch-paint hit-tests handles and ordinary artwork with the SAME static
-  // `Tool.TOLERANCE` (2), often in ONE hitTestAll call (the bounding-box tool's
-  // match() accepts both helper handles and normal items). Redefining that
-  // getter made handles easy to grab, but it also widened every "did I click a
-  // shape?" test to ~22 screen px, so tapping blank space next to a square
-  // selected it.
-  //
-  // Leave the static getter alone. Wrap hitTest/hitTestAll instead: for
-  // handle-capable lookups, retry with a large tolerance but return ONLY the
-  // handle hits from that wide result. Returning the whole wide result would
-  // leak normal artwork selected by the large tolerance -- that is exactly the
-  // "I tapped blank space and the square got selected" bug.
+  // Tool.TOLERANCE (2). Wrapping hitTest/hitTestAll instead of redefining that
+  // getter widens only handle-capable lookups and returns ONLY the handle hits
+  // from the wide result, so blank space next to a square stays blank.
   function isHandleCapable (opts) {
     if (!opts) return false;
     if (opts.handles === true) return true;
@@ -99,7 +63,7 @@ export default function (api) {
       try {
         var s = Function.prototype.toString.call(f);
         return s.indexOf('isScaleHandle') !== -1 || s.indexOf('isRotHandle') !== -1;
-      } catch (err) { /* opaque match function: treat as ordinary lookup */ }
+      } catch (err) { /* opaque match function */ }
     }
     return false;
   }
@@ -136,8 +100,7 @@ export default function (api) {
         for (var i = 0; i < list.length; i++) {
           if (isHandleHit(list[i])) handles.push(list[i]);
         }
-        if (!handles.length) return res;  // no handle nearby: keep native radius
-        // Merge with hits already found at native tolerance, de-duplicated.
+        if (!handles.length) return res;
         var base = Array.isArray(res) ? res : (res ? [res] : []);
         var seen = {}, merged = [];
         for (var j = 0; j < base.length; j++) {
@@ -156,450 +119,189 @@ export default function (api) {
     proto.__twHitTestPatched = true;
   }
 
-  function cloneTouches (list) {
-    var out = [];
-    for (var i = 0; i < (list && list.length || 0); i++) {
-      var t = list[i];
-      out.push({
-        identifier: t.identifier || 0,
-        clientX: t.clientX, clientY: t.clientY,
-        pageX: t.pageX || t.clientX, pageY: t.pageY || t.clientY,
-        screenX: t.screenX || t.clientX, screenY: t.screenY || t.clientY,
-        target: t.target || null,
-        radiusX: t.radiusX || 0, radiusY: t.radiusY || 0,
-        force: t.force === undefined ? 1 : t.force,
-        rotationAngle: t.rotationAngle || 0
-      });
-    }
-    return out;
-  }
-
-  function makeTouchEvent (type, src) {
-    var ev = new Event(type, {bubbles: true, cancelable: true});
-    Object.defineProperty(ev, 'touches', {value: cloneTouches(src.touches)});
-    Object.defineProperty(ev, 'targetTouches', {value: cloneTouches(src.targetTouches || src.touches)});
-    Object.defineProperty(ev, 'changedTouches', {value: cloneTouches(src.changedTouches || src.touches)});
-    Object.defineProperty(ev, '__twSynthetic', {value: true});
-    return ev;
-  }
-
-  function dropPendingStart () {
-    pendingStart = null;
-    pendingMoves = [];
-  }
-
-  function snapshot (e) {
-    return {
-      target: e.target,
-      touches: cloneTouches(e.touches),
-      targetTouches: cloneTouches(e.targetTouches || e.touches),
-      changedTouches: cloneTouches(e.changedTouches || e.touches)
-    };
-  }
-
-  // Decision = drawing: replay the held touchstart plus buffered touchmoves,
-  // then stop intercepting so paper.js keeps drawing normally.
-  function flushPendingStart () {
-    if (!pendingStart) return;
-    var s = pendingStart;
-    var moves = pendingMoves.slice();
-    dropPendingStart();
-    try {
-      if (s.target && s.target.dispatchEvent) s.target.dispatchEvent(makeTouchEvent('touchstart', s));
-      for (var i = 0; i < moves.length; i++) {
-        var m = moves[i];
-        if (m.target && m.target.dispatchEvent) m.target.dispatchEvent(makeTouchEvent('touchmove', m));
-      }
-    } catch (err) { /* replay failure does not affect gesture blocking */ }
-  }
-
-  // Decision = tap: no drag, no second finger. Commit one dot at lift time
-  // with a synthetic touchstart/touchend pair. paper.js never saw a toolDown.
-  function commitTap () {
-    if (!pendingStart) return;
-    var s = pendingStart;
-    dropPendingStart();
-    try {
-      if (!s.target || !s.target.dispatchEvent) return;
-      s.target.dispatchEvent(makeTouchEvent('touchstart', s));
-      s.target.dispatchEvent(makeTouchEvent('touchend', {
-        touches: [], targetTouches: [], changedTouches: s.changedTouches
-      }));
-    } catch (err) { /* commit failure does not affect state cleanup */ }
-  }
-
+  // ---- wheel construction: only ever sent to the paint canvas ------------
   function makeWheel (x, y, sx, sy, deltaY, ctrl, deltaX) {
     var opts = {
       bubbles: true, cancelable: true, view: window, detail: 0,
       clientX: x, clientY: y, screenX: sx, screenY: sy,
       button: 0, buttons: 0,
-      ctrlKey: ctrl !== false, // scratch-blocks uses this to distinguish zoom from pan
+      ctrlKey: ctrl !== false,
       metaKey: false, shiftKey: false, altKey: false,
       deltaX: deltaX || 0, deltaY: deltaY, deltaZ: 0, deltaMode: 0
     };
     var ev;
     if (typeof WheelEvent === 'function') {
-      try { ev = new WheelEvent('wheel', opts); } catch (e) { /* fall through to fallback */ }
+      try { ev = new WheelEvent('wheel', opts); } catch (e) { /* fall through */ }
     }
     if (!ev || ev.type !== 'wheel') {
-      if (typeof MouseEvent === 'function') {
-        ev = new MouseEvent('wheel', opts);
-      } else {
+      if (typeof MouseEvent === 'function') ev = new MouseEvent('wheel', opts);
+      else {
         ev = document.createEvent('MouseEvents');
         ev.initMouseEvent('wheel', true, true, window, 0,
           sx, sy, x, y, ctrl !== false, false, false, false, 0, null);
       }
       ['deltaX', 'deltaY', 'deltaZ', 'deltaMode', 'ctrlKey'].forEach(function (k) {
         try { Object.defineProperty(ev, k, {value: opts[k], configurable: true}); }
-        catch (e2) { /* read-only property, ignore */ }
+        catch (e2) { /* read-only property */ }
       });
     }
     return ev;
   }
 
-  function pickTarget (x, y) {
-    var el = document.elementFromPoint(x, y);
-    if (!el) return document.body;
-    if (typeof el.closest === 'function' && el.closest('.blocklyWorkspace')) return el;
-    var svg = (typeof el.closest === 'function' && el.closest('.blocklySvg')) ||
-      (typeof el.closest === 'function' && el.closest('.injectionDiv'));
-    if (svg) {
-      var bg = svg.querySelector('.blocklyWorkspace > rect') ||
-        svg.querySelector('.blocklyWorkspace rect');
-      if (bg) return bg;
-    }
-    return el;
+  // ---- passive observation of touch stream (no event is ever blocked) -----
+  var lastTouchEvent = null;
+  var pActive = false, pLastDist = 0, pLastCenter = null;
+  var pPendingDist = 0, pPendingX = 0, pPendingY = 0, pLastDispatch = 0;
+
+  // These are pure numbers. Resetting them has no effect on the browser's
+  // gesture pipeline, so three-finger system gestures cannot leave residue.
+  function paintReset () {
+    pActive = false; pLastDist = 0; pLastCenter = null;
+    pPendingDist = 0; pPendingX = 0; pPendingY = 0;
+    pLastDispatch = 0;            // a new gesture must not inherit the old throttle
   }
 
-  function dispatchZoom (x, y, sx, sy) {
-    if (Math.abs(pendingDist) < MIN_DELTA_PX) return false;
-    var ev = makeWheel(x, y, sx, sy, -GAIN * pendingDist);
-    pendingDist = 0;
-    var target = pickTarget(x, y);
-    if (!isZoomArea(target) && !isPaintCanvas(target)) return false;
-    if (target) target.dispatchEvent(ev);
-    if (inBlocksArea(target) && !ev.defaultPrevented && document.querySelector) {
-      var bg = document.querySelector('.blocklySvg .blocklyWorkspace > rect') ||
-        document.querySelector('.blocklyWorkspace > rect');
-      if (bg && bg !== target) {
-        var rect = bg.getBoundingClientRect ? bg.getBoundingClientRect() : null;
-        if (rect && x >= rect.left && x <= rect.right && y >= rect.top && y <= rect.bottom) {
-          bg.dispatchEvent(makeWheel(x, y, sx, sy, ev.deltaY));
-        }
-      }
-    }
+  function paintCanvasAt (x, y) {
+    var el = document.elementFromPoint && document.elementFromPoint(x, y);
+    if (!isPaintCanvas(el)) return null;
+    return (el.closest && el.closest('canvas')) || el;
+  }
+
+  function sendPaintWheel (x, y, sx, sy, deltaY, ctrl, deltaX) {
+    var canvas = paintCanvasAt(x, y);
+    if (!canvas || !canvas.dispatchEvent) return false;
+    canvas.dispatchEvent(makeWheel(x, y, sx, sy, deltaY, ctrl, deltaX));
     return true;
   }
 
-  // scratch-blocks' onMouseWheel_ does `scrollX -= deltaX; scrollY -= deltaY`
-  // for a plain wheel (ctrlKey false). Feed it the two-finger midpoint delta
-  // with the sign flipped so the workspace follows the fingers.
-  function workspaceBg () {
-    return document.querySelector('.blocklySvg .blocklyWorkspace > rect') ||
-      document.querySelector('.blocklyWorkspace > rect');
-  }
+  function observe (e) {
+    lastTouchEvent = e;           // always the current event, never a stale one
 
-  function dispatchPan (x, y, sx, sy) {
-    var dx = -PAN_GAIN * pendingPanX;
-    var dy = -PAN_GAIN * pendingPanY;
-    if (Math.abs(dx) < MIN_DELTA_PX && Math.abs(dy) < MIN_DELTA_PX) return false;
-    var target = pickTarget(x, y);
-    var inBlocks = target && typeof target.closest === 'function' &&
-      target.closest('.blocklySvg, .injectionDiv, .blocklyWorkspace');
-    // The costume editor's handleWheel pans on a plain wheel (it divides the
-    // deltas by view.zoom itself), so the same negative deltas work for both
-    // the blocks workspace and the paint canvas: content follows the fingers.
-    var inPaint = isPaintCanvas(target);
-    if (!inBlocks && !inPaint) return false;
-    pendingPanX = 0; pendingPanY = 0;
-    var ev = makeWheel(x, y, sx, sy, dy, false, dx);
-    target.dispatchEvent(ev);
-    if (inBlocks && !ev.defaultPrevented) {
-      var bg = workspaceBg();
-      if (bg && bg !== target) {
-        var rect = bg.getBoundingClientRect ? bg.getBoundingClientRect() : null;
-        if (rect && x >= rect.left && x <= rect.right && y >= rect.top && y <= rect.bottom) {
-          bg.dispatchEvent(makeWheel(x, y, sx, sy, dy, false, dx));
-        }
-      }
+    // Locked modifiers are pressed before the first finger reaches the costume
+    // editor and released when the last finger lifts. No event interception.
+    if (e.type === 'touchstart' && e.touches && e.touches.length === 1 &&
+        inPaintEditor(e.target)) pressModsDown();
+    if ((e.type === 'touchend' || e.type === 'touchcancel') &&
+        (!e.touches || e.touches.length === 0)) pressModsUp();
+
+    var n = e.touches ? e.touches.length : 0;
+    if (n !== 2) { paintReset(); return; }   // 1 finger = draw, 3+ = system
+
+    var a = e.touches[0], b = e.touches[1];
+    var d = dist(a, b), c = center(a, b);
+    if (!pActive) {
+      pActive = true; pLastDist = d; pLastCenter = c;
+      return;
     }
-    return true;
+    pPendingDist += d - pLastDist;
+    pLastDist = d;
+    if (pLastCenter) {
+      pPendingX += c.x - pLastCenter.x;
+      pPendingY += c.y - pLastCenter.y;
+    }
+    pLastCenter = c;
+
+    if (e.type !== 'touchmove') return;
+    if (Date.now() - pLastDispatch < MIN_INTERVAL_MS) return;
+    var fired = false;
+    if (Math.abs(pPendingDist) >= MIN_DELTA_PX) {
+      var dy = -PAINT_ZOOM_GAIN * pPendingDist;
+      pPendingDist = 0;
+      fired = sendPaintWheel(c.x, c.y, c.sx, c.sy, dy, true, 0) || fired;
+    }
+    if (Math.abs(pPendingX) >= MIN_DELTA_PX || Math.abs(pPendingY) >= MIN_DELTA_PX) {
+      var dx = -PAINT_PAN_GAIN * pPendingX;
+      var dy2 = -PAINT_PAN_GAIN * pPendingY;
+      pPendingX = 0; pPendingY = 0;
+      fired = sendPaintWheel(c.x, c.y, c.sx, c.sy, dy2, false, dx) || fired;
+    }
+    if (fired) pLastDispatch = Date.now();
   }
 
-  function flushPan () {
-    if (!lastCenter) return;
-    dispatchPan(lastCenter.x, lastCenter.y, lastCenter.sx, lastCenter.sy);
+  ['touchstart', 'touchmove', 'touchend', 'touchcancel'].forEach(function (type) {
+    document.addEventListener(type, observe, {capture: true, passive: true});
+  });
+
+  // ---- blocks workspace: hook the host's own dragger (Gandi's approach) --
+  var hooked = false;
+  function isTwoTouch (ev) {
+    if (!ev || !ev.touches || ev.touches.length !== 2) return false;
+    return (typeof TouchEvent !== 'undefined' && ev instanceof TouchEvent) ||
+      ev.type === 'touchstart' || ev.type === 'touchmove';
+  }
+  function currentTouchEvent () {
+    var ev = window.event;
+    if (ev && /^touch(start|move|end|cancel)$/.test(ev.type || '')) {
+      return isTwoTouch(ev) ? ev : null;   // an explicit non-2-finger event wins
+    }
+    return isTwoTouch(lastTouchEvent) ? lastTouchEvent : null;
   }
 
-  function reset (suppressClicks) {
-    if (active && suppressClicks) suppressUntil = Date.now() + CLICK_SUPPRESS_MS;
-    active = false;
-    lastDist = 0;
-    pendingDist = 0;
-    lastCenter = null;
-    pendingPanX = 0; pendingPanY = 0;
-    firstTouch = null;
-  }
+  function hookBlocks (Blockly) {
+    var Dragger = Blockly && Blockly.WorkspaceDragger;
+    var proto = Dragger && Dragger.prototype;
+    if (!proto || proto.__twPinchHooked) return;
+    var origStart = proto.startDrag, origDrag = proto.drag, origEnd = proto.endDrag;
+    if (typeof origDrag !== 'function') return;
+    var pinching = false, lastDist = 0;
 
-  // When the first finger was not on the costume canvas, dispatch a synthetic
-  // touchcancel so paper.js clears dragging/mouseDown (belt and braces).
-  function cancelPendingStroke (t) {
-    if (!CANCEL_PENDING_STROKE || !t || !document.createEvent && typeof Event !== 'function') return;
-    try {
-      var ev = new Event('touchcancel', {bubbles: true, cancelable: true});
-      var point = {
-        clientX: t.clientX, clientY: t.clientY,
-        pageX: t.pageX || t.clientX, pageY: t.pageY || t.clientY,
-        screenX: t.screenX || t.clientX, screenY: t.screenY || t.clientY
-      };
-      Object.defineProperty(ev, 'touches', {value: []});
-      Object.defineProperty(ev, 'targetTouches', {value: []});
-      Object.defineProperty(ev, 'changedTouches', {value: [point]});
-      Object.defineProperty(ev, '__twSynthetic', {value: true});
-      var el = (document.elementFromPoint && document.elementFromPoint(t.clientX, t.clientY)) ||
-        document.body;
-      el.dispatchEvent(ev);
-    } catch (err) { /* fallback failure does not affect later blocking */ }
-  }
-
-  function blockSinglePointer (e) {
-    if (!BLOCK_SINGLE_POINTER) return;
-    if (addonDisabled() && !draining) return;
-    if (!active && !draining && !ignoreMulti && Date.now() >= suppressUntil) return;
-    if (e.__twSynthetic) return;
-    e.preventDefault();
-    e.stopPropagation();
-  }
-
-  function stopEvent (e) {
-    if (e.cancelable) e.preventDefault();
-    if (e.stopImmediatePropagation) e.stopImmediatePropagation();
-    else e.stopPropagation();
-  }
-
-  function addonDisabled () {
-    return api.addon.self.disabled;
-  }
-
-  function clearNativeGesture (point, force) {
-    var now = Date.now();
-    if (!force && now - lastNativeClear < NATIVE_CLEAR_MS) return;
-    lastNativeClear = now;
-    var p = point || {clientX: 0, clientY: 0};
-    var target = (point && document.elementFromPoint &&
-      document.elementFromPoint(p.clientX, p.clientY)) ||
-      document.body || document.documentElement;
-    if (!target || !target.dispatchEvent) return;
-
-    var touch = {
-      clientX: p.clientX, clientY: p.clientY,
-      pageX: p.pageX || p.clientX, pageY: p.pageY || p.clientY,
-      screenX: p.screenX || p.clientX, screenY: p.screenY || p.clientY
+    proto.startDrag = function () {
+      var ev = currentTouchEvent();
+      if (ev) { pinching = true; lastDist = dist(ev.touches[0], ev.touches[1]); }
+      return origStart.apply(this, arguments);
     };
+
+    proto.drag = function () {
+      var ev = currentTouchEvent();
+      var ws = this.workspace_;
+      if (!ev || !ws || typeof ws.zoom !== 'function' ||
+          !Blockly.utils || typeof Blockly.utils.mouseToSvg !== 'function') {
+        pinching = false;
+        return origDrag.apply(this, arguments);
+      }
+      if (!pinching) {
+        pinching = true;
+        lastDist = dist(ev.touches[0], ev.touches[1]);
+      }
+      var t = ev.touches;
+      var nd = dist(t[0], t[1]);
+      var amount = BLOCKS_ZOOM_GAIN * (nd - lastDist);
+      lastDist = nd;
+      if (amount) {
+        var mid = {
+          clientX: (t[0].clientX + t[1].clientX) / 2,
+          clientY: (t[0].clientY + t[1].clientY) / 2
+        };
+        var p = Blockly.utils.mouseToSvg(mid, ws.getParentSvg(), ws.getInverseScreenCTM());
+        ws.zoom(p.x, p.y, amount);
+      }
+      // Gandi intentionally does not call the original drag while zooming:
+      // the host dragger still owns start/end of the sequence.
+    };
+
+    proto.endDrag = function () {
+      if (pinching) { pinching = false; return; }
+      return origEnd.apply(this, arguments);
+    };
+    proto.__twPinchHooked = true;
+  }
+
+  function tryHook () {
+    if (hooked) return;
+    var B = window.Blockly;
+    if (B && B.WorkspaceDragger) { hooked = true; hookBlocks(B); }
+  }
+  tryHook();
+  if (api && api.traps && typeof api.traps.getBlockly === 'function') {
     try {
-      var cancel = new Event('touchcancel', {bubbles: true, cancelable: true});
-      Object.defineProperty(cancel, 'touches', {value: []});
-      Object.defineProperty(cancel, 'targetTouches', {value: []});
-      Object.defineProperty(cancel, 'changedTouches', {value: [touch]});
-      Object.defineProperty(cancel, '__twSynthetic', {value: true});
-      target.dispatchEvent(cancel);
-    } catch (err) { /* cleanup failure must not block the native gesture */ }
-
-    // A WebView may already have synthesized mouse input before the third
-    // contact arrived. Release any page-level drag as well as touch state.
-    try {
-      var up = document.createEvent('MouseEvents');
-      up.initMouseEvent('mouseup', true, true, window, 0,
-        touch.screenX, touch.screenY, touch.clientX, touch.clientY,
-        false, false, false, false, 0, null);
-      Object.defineProperty(up, '__twSynthetic', {value: true});
-      target.dispatchEvent(up);
-    } catch (err2) { /* cleanup failure must not block the native gesture */ }
+      api.traps.getBlockly().then(function (B) {
+        if (B && !hooked) { hooked = true; hookBlocks(B); }
+      }, function () {});
+    } catch (err) { /* api unavailable: window.Blockly fallback covers it */ }
   }
 
-  function finishMultiTouch (point) {
-    if (multiTimer) {
-      clearTimeout(multiTimer);
-      multiTimer = null;
-    }
-    if (!ignoreMulti) return;
-    ignoreMulti = false;
-    draining = false;
-    reset(true);
-    suppressUntil = Math.max(suppressUntil, Date.now() + CLICK_SUPPRESS_MS);
-    pressModsUp();
-    clearNativeGesture(point);
-  }
-
-  api.addon.self.addEventListener('disabled', function () {
-    if (pendingStart) flushPendingStart();
-    if (active || draining) clearNativeGesture(firstTouch);
-    finishMultiTouch(firstTouch);
-    draining = false;
-    reset(false);
-    pressModsUp();
-  });
-  api.addon.self.addEventListener('reenabled', function () {
-    setTimeout(function () { clearNativeGesture(null, true); }, 0);
-  });
-
-  document.addEventListener('touchstart', function (e) {
-    if (e.__twSynthetic) return;
-    patchHitTests();
-
-    if (addonDisabled()) return;
-    if (ignoreMulti) return;
-
-    // A three-finger gesture belongs to the WebView/system. Do not prevent its
-    // event sequence: cancel any page-side state from the intercepted pinch,
-    // then let the native gesture finish normally.
-    if (e.touches.length >= 3) {
-      var point = e.changedTouches && e.changedTouches[0];
-      var gesturePoint = firstTouch || point || e.touches[0];
-      dropPendingStart();
-      reset(false);
-      draining = false;
-      ignoreMulti = true;
-      suppressUntil = Date.now() + CLICK_SUPPRESS_MS;
-      clearNativeGesture(gesturePoint);
-      multiTimer = setTimeout(function () {
-        finishMultiTouch(gesturePoint);
-      }, MULTI_IGNORE_MS);
-      return;
-    }
-    if (draining) { stopEvent(e); return; }   // no new finger may leak through
-    if (e.touches.length === 1) {
-      if (inPaintEditor(e.target)) pressModsDown();
-      firstTouch = {clientX: e.touches[0].clientX, clientY: e.touches[0].clientY};
-      if (GUARD_PAINT_START && isPaintCanvas(e.target) && e.cancelable &&
-          typeof Event === 'function') {
-        // Hold the costume-canvas start: paper.js plots a dot on touchstart.
-        // Decide replay / discard / commit after drag, second finger, or lift.
-        stopEvent(e);
-        pendingStart = snapshot(e);
-        pendingMoves = [];
-        return;
-      }
-      return;                                 // single finger passes through
-    }
-
-    // Second finger down = zoom mode
-    var guarded = !!pendingStart;             // was the start held by the guard?
-    dropPendingStart();                       // discard the held start, no replay
-    draining = true;
-    active = true;
-    lastDist = dist(e.touches[0], e.touches[1]);
-    pendingDist = 0;
-    lastCenter = center(e.touches[0], e.touches[1]);
-    pendingPanX = 0; pendingPanY = 0;
-    if (!guarded) cancelPendingStroke(firstTouch || e.touches[0]);
-    stopEvent(e);
-  }, {capture: true, passive: false});
-
-  document.addEventListener('touchmove', function (e) {
-    if (e.__twSynthetic) return;
-    if (addonDisabled() || ignoreMulti) return;
-
-    if (pendingStart) {
-      pendingMoves.push(snapshot(e));
-      var t0 = e.touches[0];
-      var moved = t0 && firstTouch &&
-        (Math.abs(t0.clientX - firstTouch.clientX) > MOVE_TOLERANCE ||
-         Math.abs(t0.clientY - firstTouch.clientY) > MOVE_TOLERANCE);
-      // Drag = drawing mode: replay start + buffered strokes, then stop guarding
-      if (moved) flushPendingStart();
-      stopEvent(e);                           // block native; replay already covers it
-      return;
-    }
-
-    if (draining && e.touches.length < 2) { stopEvent(e); return; }
-    // Exactly two contacts constitute a pinch/pan. One finger is drawing,
-    // three is a system gesture: neither may produce a wheel.
-    if (e.touches.length !== 2) return;
-    if (e.cancelable) e.preventDefault();
-    if (BLOCK_SINGLE_POINTER) stopEvent(e);
-
-    if (!active) {
-      active = true;
-      lastDist = dist(e.touches[0], e.touches[1]);
-      pendingDist = 0;
-      lastCenter = center(e.touches[0], e.touches[1]);
-      pendingPanX = 0; pendingPanY = 0;
-      return;
-    }
-    var d = dist(e.touches[0], e.touches[1]);
-    pendingDist += d - lastDist;
-    lastDist = d;
-    var c = center(e.touches[0], e.touches[1]);
-    if (lastCenter) {
-      pendingPanX += c.x - lastCenter.x;
-      pendingPanY += c.y - lastCenter.y;
-    }
-    lastCenter = c;
-
-    if (Date.now() - lastDispatch < MIN_INTERVAL_MS) return;
-    var zoomed = dispatchZoom(c.x, c.y, c.sx, c.sy);
-    var panned = dispatchPan(c.x, c.y, c.sx, c.sy);
-    if (zoomed || panned) lastDispatch = Date.now();
-  }, {capture: true, passive: false});
-
-  function onEnd (e) {
-    if (e.__twSynthetic) return;
-    if (ignoreMulti) {
-      if (e.type === 'touchcancel' || !e.touches || e.touches.length === 0) {
-        finishMultiTouch(e.changedTouches && e.changedTouches[0]);
-      }
-      return;
-    }
-    if (addonDisabled() && !draining) return;
-    // A tap replays synthetic touch events in commitTap(); keep the locked
-    // modifiers down until that replay has reached paper.js.
-    if (!pendingStart && (!e.touches || e.touches.length === 0)) pressModsUp();
-
-    // Decision = tap: commit the single dot now
-    if (pendingStart) {
-      commitTap();
-      stopEvent(e);                           // block native touchend and synthetic mouse events
-      pressModsUp();
-      return;
-    }
-
-    if (draining) {
-      if (e.touches && e.touches.length > 0) { stopEvent(e); return; }
-      if (Math.abs(pendingDist) >= MIN_DELTA_PX) {
-        var t = e.changedTouches && e.changedTouches[0];
-        if (t) dispatchZoom(t.clientX, t.clientY, t.screenX, t.screenY);
-      }
-      flushPan();
-      stopEvent(e);
-      draining = false;
-      reset(true);
-      return;
-    }
-
-    if (active && e.touches && e.touches.length >= 2) {
-      lastDist = dist(e.touches[0], e.touches[1]);
-      stopEvent(e);
-      return;
-    }
-    if (active && Math.abs(pendingDist) >= MIN_DELTA_PX) {
-      var t2 = (e.touches && e.touches[0]) || (e.changedTouches && e.changedTouches[0]);
-      if (t2) dispatchZoom(t2.clientX, t2.clientY, t2.screenX, t2.screenY);
-    }
-    if (active) flushPan();
-    if (active && e.cancelable) e.preventDefault();
-    reset(true);
-  }
-  document.addEventListener('touchend', onEnd, {capture: true, passive: false});
-  document.addEventListener('touchcancel', onEnd, {capture: true, passive: false});
-
-  ['mousedown', 'mousemove', 'mouseup', 'click', 'dblclick',
-    'pointerdown', 'pointermove', 'pointerup', 'pointercancel'].forEach(function (type) {
-    document.addEventListener(type, blockSinglePointer, true);
-  });
-
-  window.addEventListener('resize', function () { patchHitTests(); positionKeybar(); });
-  window.addEventListener('orientationchange', function () { patchHitTests(); positionKeybar(); });
+  window.addEventListener('resize', function () { patchHitTests(); positionKeybar(); tryHook(); });
+  window.addEventListener('orientationchange', function () { patchHitTests(); positionKeybar(); tryHook(); });
   patchHitTests();
 
   var style = document.createElement('style');
@@ -844,6 +546,7 @@ export default function (api) {
 
   function startKeybarObserver () {
     patchHitTests();
+    tryHook();
     var target = document.body || document.documentElement;
     if (target && typeof MutationObserver === 'function') {
       var pendingLayout = false;
@@ -864,7 +567,5 @@ export default function (api) {
   }
   if (document.body || document.documentElement) startKeybarObserver();
   else document.addEventListener('DOMContentLoaded', startKeybarObserver, {once: true});
-
-  setTimeout(function () { clearNativeGesture(null, true); }, 0);
 
 };
